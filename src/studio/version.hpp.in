@@ -1,0 +1,9 @@
+#pragma once
+
+namespace studio {
+
+inline constexpr char kName[] = "Photo Studio PLUS";
+inline constexpr char kVersion[] = "@PROJECT_VERSION@";
+inline constexpr char kAuthor[] = "durg";
+
+} // namespace studio

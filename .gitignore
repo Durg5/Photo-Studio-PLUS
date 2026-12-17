@@ -1,0 +1,31 @@
+# Build & IDE artifacts
+build/
+out/
+dist/
+target/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.sln
+*.vcxproj*
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.asi
+*.dll
+
+# Local-only context, drive paths, & scratch files
+*.local.md
+*.local.txt
+*.local.json
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Locally installed SDK packages & per-user CMake presets
+.deps/
+CMakeUserPresets.json

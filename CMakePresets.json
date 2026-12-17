@@ -1,0 +1,38 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "installDir": "${sourceDir}/out/${presetName}",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "${sourceDir}/.deps/vise-sdk"
+      }
+    },
+    {
+      "name": "msvc",
+      "displayName": "MSVC x64 (Visual Studio 2026)",
+      "inherits": "base",
+      "generator": "Visual Studio 18 2026",
+      "architecture": { "value": "x64", "strategy": "set" }
+    },
+    {
+      "name": "clang-cl",
+      "displayName": "clang-cl x64 (Ninja, run from a VS developer shell)",
+      "inherits": "base",
+      "generator": "Ninja Multi-Config",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER_TYPE": "LLD"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "msvc-debug", "configurePreset": "msvc", "configuration": "Debug" },
+    { "name": "msvc-release", "configurePreset": "msvc", "configuration": "RelWithDebInfo" },
+    { "name": "clang-cl-debug", "configurePreset": "clang-cl", "configuration": "Debug" },
+    { "name": "clang-cl-release", "configurePreset": "clang-cl", "configuration": "RelWithDebInfo" }
+  ]
+}
