@@ -32,6 +32,9 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <iterator>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -62,7 +65,7 @@ std::atomic<uint64_t> g_finished{0};
 std::mutex g_fin_mutex;
 std::condition_variable g_fin_cv;
 std::atomic<OutputFormat> g_format{OutputFormat::Png};
-std::atomic<uint32_t> g_exposure_ms{0};
+std::atomic<uint32_t> g_exposure_us{0};
 std::atomic<uint32_t> g_super{1};
 std::atomic<bool> g_follow{false};
 std::atomic<bool> g_shooting{false};
@@ -500,19 +503,25 @@ void save_one(Device& dev, HWND hwnd)
     // For a long exposure the world is then let run and every frame that arrives
     // during the exposure is averaged.
     const float white = sdr_white(hwnd);
-    uint32_t exposure_ms = g_exposure_ms.load(std::memory_order_relaxed);
-    const uint32_t exposure_asked = exposure_ms;
+    uint32_t exposure_us = g_exposure_us.load(std::memory_order_relaxed);
+    const uint32_t exposure_asked = exposure_us;
     g_meta.clear();
     // Safety switch: a long exposure in a vehicle used to wedge the world update (fixed by
     // the shared-block wait in timeflow). Set true to fall back to a plain photo in a
     // vehicle if that ever comes back.
     constexpr bool kRefuseVehicleExposure = false;
-    if (kRefuseVehicleExposure && exposure_ms && game::follow_in_vehicle()) {
+    if (kRefuseVehicleExposure && exposure_us && game::follow_in_vehicle()) {
         game::camera_notice("Long exposure needs you on foot for now");
         PSP_WARN("photo: long exposure refused while the player is in a vehicle; "
                  "taking a plain photo instead");
-        exposure_ms = 0;
+        exposure_us = 0;
     }
+    // Shutters faster than 1/1000 s: the game's clocks step no finer than 1/3000 s per frame
+    // when slowed (floor at 0x6847660, Hermes 09a Q5), and nothing visibly moves in under a
+    // millisecond anyway, so these are taken as a still frame (with its sub-pixel
+    // accumulation). The time asked for still goes in the metadata.
+    if (exposure_us > 0 && exposure_us < 1000)
+        exposure_us = 0;
     // HDR output composes in linear scRGB; an SDR desktop hands over the same floats with
     // sRGB-encoded values. Summing those biases the result dark, so each sample is
     // linearised on the way in and tone mapped once at the end either way.
@@ -662,7 +671,7 @@ void save_one(Device& dev, HWND hwnd)
                         sr.bh = h * sr.factor;
                         sr.rgb.assign(static_cast<size_t>(sr.bw) * sr.bh * 3, 0.0f);
                         sr.weight.assign(static_cast<size_t>(sr.bw) * sr.bh, 0.0f);
-                        if (exposure_ms != 0)
+                        if (exposure_us != 0)
                             sr.sq.assign(static_cast<size_t>(sr.bw) * sr.bh, 0.0f);
                     }
                 }
@@ -703,7 +712,7 @@ void save_one(Device& dev, HWND hwnd)
         }
     };
 
-    const bool jittered = exposure_ms == 0 && game::camera_owns_pose();
+    const bool jittered = exposure_us == 0 && game::camera_owns_pose();
     const int sr_samples = sr_fresh
                                ? std::clamp(static_cast<int>(12 * sr_want * sr_want), kSamples, 160)
                                : std::clamp(static_cast<int>(8 * sr_want * sr_want), kSamples, 96);
@@ -711,7 +720,7 @@ void save_one(Device& dev, HWND hwnd)
     // world by 1/fps: more frames, smoother trails (moving lights become one beam instead
     // of a row of dots) and a longer wait. `exposure_fps` under [photo], 30..480.
     UINT exposure_fps = 240;
-    if (exposure_ms != 0) {
+    if (exposure_us != 0) {
         const std::wstring ini = settings_path();
         if (!ini.empty())
             exposure_fps = std::clamp(GetPrivateProfileIntW(L"photo", L"exposure_fps", 240, ini.c_str()),
@@ -727,11 +736,14 @@ void save_one(Device& dev, HWND hwnd)
             exposure_fps = std::min(exposure_fps, cap);
         }
     }
-    const int samples = exposure_ms == 0
+    const int samples = exposure_us == 0
                             ? (jittered ? (sr_want > 1 ? sr_samples : kSamples) : 1)
-                            : std::clamp(static_cast<int>(static_cast<uint64_t>(exposure_ms) *
-                                                          exposure_fps / 1000),
-                                         sr_want > 1 ? sr_samples / 2 : 16, 1000);
+                            : std::clamp(static_cast<int>(static_cast<uint64_t>(exposure_us) *
+                                                          exposure_fps / 1000000),
+                                         std::min(sr_want > 1 ? sr_samples / 2 : 16,
+                                                  // no frame advances less than 1/3000 s
+                                                  std::max(1, static_cast<int>(exposure_us / 334))),
+                                         1000);
     // Frames without history need no settling after a sub-pixel move.
     const int settle = reset_guard.on ? 1 : (sr_want > 1 ? kSrSettleFrames : kSettleFrames);
     LARGE_INTEGER qpc_freq{};
@@ -746,7 +758,7 @@ void save_one(Device& dev, HWND hwnd)
              size.Width, size.Height, white,
              linear_source ? "" : " (sRGB source: linearised per sample)");
 
-    if (exposure_ms == 0) {
+    if (exposure_us == 0) {
         // Accumulation: the same still frame, rendered kSamples times with the camera moved
         // a fraction of a pixel each time, summed. This is what removes the stair-stepping
         // a single frame has, without any post-process blur.
@@ -779,7 +791,7 @@ void save_one(Device& dev, HWND hwnd)
         // the engine's own frame time and reads back what the game clock really advanced),
         // and every frame shown meanwhile is one sample. The exposure ends when the game
         // clock says the full exposure has passed, whatever the frame rate was.
-        const double exposure_s = exposure_ms / 1000.0;
+        const double exposure_s = exposure_us / 1e6;
         game::timeflow_set_slice(static_cast<float>(exposure_s / samples));
         const ULONGLONG deadline = GetTickCount64() + 5000 + static_cast<ULONGLONG>(samples) * 200;
         while (GetTickCount64() < deadline) {
@@ -846,7 +858,7 @@ void save_one(Device& dev, HWND hwnd)
                  sr.spread_y1, sr.w, sr.h, sr.bw, sr.bh);
         if (sr.joined >= 2 && w == sr.w && h == sr.h) {
             std::vector<float> enlarged;
-            if (exposure_ms != 0) {
+            if (exposure_us != 0) {
                 enlarged = sum;
                 super_enlarge(sr, enlarged);
             }
@@ -859,7 +871,7 @@ void save_one(Device& dev, HWND hwnd)
             const UINT pct = ini.empty() ? 60u
                                          : GetPrivateProfileIntW(L"photo", L"sr_sharpen", 60, ini.c_str());
             super_sharpen(sr, sum, static_cast<float>(std::min(pct, 200u)) / 100.0f);
-            if (exposure_ms != 0) {
+            if (exposure_us != 0) {
                 const double still = super_blend_motion(sr, sum, enlarged, averaged);
                 PSP_INFO("photo: long exposure: %.0f%% of the picture still with detail (joined), the rest "
                          "from the enlarged average", still * 100.0);
@@ -903,9 +915,9 @@ void save_one(Device& dev, HWND hwnd)
             }
         }
     }
-    PSP_INFO("photo: %d frame%s %s (%u ms of game time, %d black, %d repeats, %s source)",
+    PSP_INFO("photo: %d frame%s %s (%u us of shutter, %d black, %d repeats, %s source)",
              averaged, averaged == 1 ? "" : "s", jittered ? "accumulated" : "averaged",
-             exposure_ms, black, repeats, linear_source ? "linear" : "sRGB");
+             exposure_us, black, repeats, linear_source ? "linear" : "sRGB");
     // What the picture actually holds, against SDR white: the numbers to judge the capture's
     // exposure and colour handling by, without having to open the file.
     {
@@ -942,7 +954,7 @@ void save_one(Device& dev, HWND hwnd)
         std::snprintf(
             m, sizeof m,
             "%s %s\n"
-            "Exposure: %u ms%s\n"
+            "Exposure: %.6f s%s\n"
             "Game time captured: %.3f s in %u world passes\n"
             "Frames: %d %s (%d black, %d repeats)\n"
             "Super resolution: %ux requested, %ux used, %d frames joined, %s frames\n"
@@ -955,17 +967,17 @@ void save_one(Device& dev, HWND hwnd)
             "SDR white: %.2f (%s source)\n"
             "Stall rescues: %u\n"
             "Shared-block waits: %u",
-            studio::kName, studio::kVersion, exposure_ms,
-            exposure_asked != exposure_ms ? " (long exposure refused)" : "",
-            exposure_ms ? game::timeflow_game_seconds() : 0.0,
-            exposure_ms ? game::timeflow_passes() : 0u, averaged,
+            studio::kName, studio::kVersion, exposure_asked / 1e6,
+            exposure_asked != exposure_us ? (exposure_us == 0 && exposure_asked < 1000 ? " (still frame: under 1 ms)" : " (long exposure refused)") : "",
+            exposure_us ? game::timeflow_game_seconds() : 0.0,
+            exposure_us ? game::timeflow_passes() : 0u, averaged,
             jittered ? "accumulated" : "averaged", black, repeats,
             g_super.load(std::memory_order_relaxed), sr_factor_used ? sr_factor_used : 1u,
-            sr_joined, exposure_ms ? "long exposure, motion-blended" : sr_fresh ? "fresh" : "converged", g_follow.load(std::memory_order_relaxed) ? "on" : "off",
+            sr_joined, exposure_us ? "long exposure, motion-blended" : sr_fresh ? "fresh" : "converged", g_follow.load(std::memory_order_relaxed) ? "on" : "off",
             game::follow_in_vehicle() ? "yes" : "no", cam, game::camera_motion_blur(), w, h,
             grab_format_name(format), white, linear_source ? "linear" : "sRGB",
-            exposure_ms ? game::timeflow_rescues() : 0u,
-            exposure_ms ? game::timeflow_block_waits() : 0u);
+            exposure_us ? game::timeflow_rescues() : 0u,
+            exposure_us ? game::timeflow_block_waits() : 0u);
         g_meta = m;
     }
     // Both files share one name so they sort together.
@@ -982,7 +994,7 @@ void save_one(Device& dev, HWND hwnd)
         DngShot shot;
         shot.width = w;
         shot.height = h;
-        shot.exposure_seconds = static_cast<float>(exposure_ms) / 1000.0f;
+        shot.exposure_seconds = static_cast<float>(exposure_asked / 1e6);
         shot.hdr_source = white > 1.001f;
         const float scale = 1.0f / (white * static_cast<float>(averaged));
         const bool ok = dng_write(dng_path, shot, [&](uint32_t y, float* rgb) {
@@ -1097,16 +1109,19 @@ void load_settings() noexcept
     if (path.empty())
         return;
     const UINT fmt = GetPrivateProfileIntW(L"photo", L"format", 0, path.c_str());
-    const UINT ms = GetPrivateProfileIntW(L"photo", L"exposure_ms", 0, path.c_str());
+    // exposure_us since 0.2; exposure_ms is what 0.1 saved.
+    UINT us = GetPrivateProfileIntW(L"photo", L"exposure_us", UINT_MAX, path.c_str());
+    if (us == UINT_MAX)
+        us = GetPrivateProfileIntW(L"photo", L"exposure_ms", 0, path.c_str()) * 1000u;
     g_format.store(fmt < kFormatCount ? static_cast<OutputFormat>(fmt) : OutputFormat::Png,
                    std::memory_order_relaxed);
-    g_exposure_ms.store(ms <= 60000 ? ms : 0, std::memory_order_relaxed);
+    g_exposure_us.store(us <= 60000000u ? us : 0, std::memory_order_relaxed);
     g_follow.store(GetPrivateProfileIntW(L"photo", L"follow_player", 0, path.c_str()) != 0,
                    std::memory_order_relaxed);
     const UINT sr = GetPrivateProfileIntW(L"photo", L"super_resolution", 1, path.c_str());
     g_super.store(sr >= 1 && sr <= 4 ? sr : 1, std::memory_order_relaxed);
-    PSP_INFO("settings: format %u, exposure %u ms, super resolution %ux",
-             fmt < kFormatCount ? fmt : 0, ms <= 60000 ? ms : 0, g_super.load());
+    PSP_INFO("settings: format %u, exposure %u us, super resolution %ux",
+             fmt < kFormatCount ? fmt : 0, g_exposure_us.load(), g_super.load());
 }
 
 } // namespace
@@ -1162,13 +1177,36 @@ void grab_set_follow(bool on) noexcept
 
 bool grab_follow() noexcept { return g_follow.load(std::memory_order_relaxed); }
 
-void grab_set_exposure(uint32_t ms) noexcept
+void grab_set_exposure_us(uint32_t us) noexcept
 {
-    g_exposure_ms.store(ms, std::memory_order_relaxed);
-    save_setting(L"exposure_ms", ms);
+    g_exposure_us.store(us, std::memory_order_relaxed);
+    save_setting(L"exposure_us", us);
 }
 
-uint32_t grab_exposure() noexcept { return g_exposure_ms.load(std::memory_order_relaxed); }
+uint32_t grab_exposure_us() noexcept { return g_exposure_us.load(std::memory_order_relaxed); }
+
+uint32_t grab_exposure_step(uint32_t us, int dir) noexcept
+{
+    constexpr int n = static_cast<int>(std::size(kExposurePresetsUs));
+    // From a time that is not a preset (an ini edit), step from the nearest one below it.
+    int at = 0;
+    for (int k = 0; k < n; ++k)
+        if (kExposurePresetsUs[k] <= us)
+            at = k;
+    return kExposurePresetsUs[((at + dir) % n + n) % n];
+}
+
+void grab_exposure_words(uint32_t us, char* out, unsigned cap) noexcept
+{
+    if (us == 0)
+        std::snprintf(out, cap, "Off");
+    else if (us >= 1000000 && us % 1000000 == 0)
+        std::snprintf(out, cap, "%u s", us / 1000000);
+    else if (us >= 300000)
+        std::snprintf(out, cap, "%.1f s", us / 1e6);
+    else
+        std::snprintf(out, cap, "1/%u s", static_cast<unsigned>(1e6 / us + 0.5));
+}
 
 bool grab_shooting() noexcept { return g_shooting.load(std::memory_order_acquire); }
 

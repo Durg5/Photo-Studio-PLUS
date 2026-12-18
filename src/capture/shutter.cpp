@@ -93,7 +93,7 @@ long take_screenshot_detour(void* user, void* result)
     // request that returns at once lets the menu reappear halfway through an accumulation,
     // which is exactly how it ended up in the picture.
     const bool async = kAsyncLongExposure || (kAsyncInVehicle && game::follow_in_vehicle());
-    if (async && grab_exposure() > 0 && g_take_hooked.load(std::memory_order_relaxed)) {
+    if (async && grab_exposure_us() > 0 && g_take_hooked.load(std::memory_order_relaxed)) {
         g_async_started = GetTickCount64();
         g_async_ticket.store(grab_capture_start(), std::memory_order_release);
         PSP_INFO("shutter: long exposure runs beside the game; the take waits for it");

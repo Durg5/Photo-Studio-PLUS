@@ -34,6 +34,9 @@ bool g_hold_wanted = true;
 std::atomic<float> g_scale{1.0f};
 constexpr int kChannels = 7;
 std::atomic<float> g_slice{0.0f};
+// Slowest the world is run. Fast shutters need it tiny: 1/8000 s over 16 frames is about
+// 8 microseconds of game time per frame, a scale of ~0.0005 at 60 fps.
+constexpr double kMinScale = 0.00001;
 std::atomic<DWORD> g_update_tid{0};
 std::atomic<ULONGLONG> g_last_pass_ms{0};
 std::atomic<uint64_t> g_game_ns{0};
@@ -313,7 +316,7 @@ uint64_t time_module_detour()
         if (real_dt > 0.0005f && real_dt < 0.5f) {
             const double want = slice + g_carry;
             const double sc = want / real_dt;
-            g_scale.store(static_cast<float>(sc < 0.001 ? 0.001 : (sc > 12.0 ? 12.0 : sc)),
+            g_scale.store(static_cast<float>(sc < kMinScale ? kMinScale : (sc > 12.0 ? 12.0 : sc)),
                           std::memory_order_relaxed);
         }
     }
@@ -1742,9 +1745,8 @@ void timeflow_set_scale(float scale) noexcept
     // longer than one rendered frame, so each frame has to advance more game time than the
     // wall clock did. Clamping at 1 left every exposure short (the world ran at normal speed
     // and only the sample count bounded it). The ceiling only keeps the stepping sane.
-    constexpr float kMinScale = 0.001f;
     constexpr float kMaxScale = 12.0f;
-    g_scale.store(scale < kMinScale ? kMinScale : (scale > kMaxScale ? kMaxScale : scale),
+    g_scale.store(scale < kMinScale ? static_cast<float>(kMinScale) : (scale > kMaxScale ? kMaxScale : scale),
                   std::memory_order_relaxed);
 }
 

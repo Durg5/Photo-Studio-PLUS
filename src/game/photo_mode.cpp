@@ -57,8 +57,13 @@ constexpr uint32_t kTreePoolRva = 0x098C'C210;
 // calls natives.
 float cam_update_detour(void* self)
 {
-    const float result = g_cam_update_orig(self);
     const auto obj = reinterpret_cast<uintptr_t>(self);
+    {
+        const auto pre_vt = core::read<uintptr_t>(obj);
+        if (pre_vt && *pre_vt == g_cam_vtable)
+            camera_pre_update(obj);
+    }
+    const float result = g_cam_update_orig(self);
     g_cam_calls.fetch_add(1, std::memory_order_relaxed);
     const auto vt = core::read<uintptr_t>(obj);
     if (vt)

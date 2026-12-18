@@ -56,8 +56,9 @@ int resolve_all(Resolved& out) noexcept
     out.time_scale_lock = resolve_anchor(sites::kTimeScaleLock, failures);
     out.main_clock = resolve_anchor(sites::kMainClock, failures);
     out.render_clock = resolve_anchor(sites::kRenderClock, failures);
+    out.photo_state = resolve_anchor(sites::kPhotoState, failures);
     g_resolved = out;
-    PSP_INFO("sites: %d failed of 17", failures);
+    PSP_INFO("sites: %d failed of 18", failures);
     return failures;
 }
 

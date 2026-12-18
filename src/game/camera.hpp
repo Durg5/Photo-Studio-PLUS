@@ -9,6 +9,13 @@ namespace game {
 // Reads the controller and, while free camera is on, overwrites the camera's pose and FOV.
 void camera_frame(uintptr_t cam, bool fresh) noexcept;
 
+// Called by the camera update detour BEFORE the game's own update, on the game thread.
+// While the plugin's pose is the view, writes it into the fields the update builds its
+// pose from (not just over the result), so everything the game derives from the camera's
+// position this frame, depth of field included, uses the Studio/shot pose. Puts the game's
+// own values back when the plugin stops driving. `[studio] drive_source=0` turns it off.
+void camera_pre_update(uintptr_t cam_obj) noexcept;
+
 // Sub-pixel offset for the next rendered frames, in pixels, measured against a viewport
 // `view_height` pixels tall. Zero, zero cancels it. Any thread; applied on the camera thread.
 void camera_jitter_px(float x, float y, float view_height) noexcept;

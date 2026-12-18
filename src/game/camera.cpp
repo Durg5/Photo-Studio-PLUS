@@ -1,4 +1,4 @@
-#include "game/camera.hpp"
+﻿#include "game/camera.hpp"
 #include "game/text_label.hpp"
 
 #include "capture/grab.hpp"
@@ -6,6 +6,7 @@
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "game/follow.hpp"
+#include "game/resolve.hpp"
 #include "game/sites.hpp"
 #include "game/timeflow.hpp"
 #include "input/pad.hpp"
@@ -16,11 +17,14 @@
 
 #include <xinput.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 
 #include <atomic>
+#include <string>
 
 namespace game {
 
@@ -146,7 +150,7 @@ double g_qpc_hz = 0;
 
 constexpr Vec3 kWorldUp{0, 0, 1}; // z is the plain (non-cell) axis of the position
 constexpr double kLookRate = 1.8;  // radians per second at full stick
-constexpr double kFovRate = 30.0;  // degrees per second
+constexpr double kFovRate = 30.0;  // degrees per second at 50 degrees
 constexpr double kMinSpeed = 0.25, kMaxSpeed = 64.0;
 
 bool read_pose(uintptr_t cam_obj, FreeCam& fc) noexcept
@@ -227,8 +231,10 @@ void step(const input::Pad& pad, double dt) noexcept
     side = dot(side, side) < 1e-6 ? fc.right : normalize(side);
     fc.pos = fc.pos + along * (pad.ly * s) + side * (pad.lx * s);
 
-    // Zoom: RT in (narrower), LT out (wider), like photo mode's ZOOM.
-    double fov = fc.fov + (pad.lt - pad.rt) * kFovRate * dt;
+    // Zoom: RT in (narrower), LT out (wider), over the full 1..130 degree range, faster
+    // the wider it is so long lenses stay fine to adjust.
+    const double rate = kFovRate * (0.15 + fc.fov / 60.0);
+    double fov = fc.fov + (pad.lt - pad.rt) * rate * dt;
     fc.fov = static_cast<float>(fov < cam::kFovMin ? cam::kFovMin
                                 : fov > cam::kFovMax ? cam::kFovMax
                                                      : fov);
@@ -337,8 +343,14 @@ void apply(uintptr_t cam_obj, FreeCam& in) noexcept
     apply_raw(cam_obj, follow_adjust(in));
 }
 
+// The last pose apply_raw wrote, without the sub-pixel offset, for camera_pre_update.
+FreeCam g_applied;
+bool g_applied_now = false;  // apply_raw ran this camera frame
+
 void apply_raw(uintptr_t cam_obj, const FreeCam& fc) noexcept
 {
+    g_applied = fc;
+    g_applied_now = true;
     // Sub-pixel sampling. A small rotation of the applied basis moves the whole image by a
     // fraction of a pixel and nothing else: unlike a sideways translation it has no
     // parallax between near and far geometry, so every sample is the same picture, shifted.
@@ -429,13 +441,268 @@ void motion_blur_frame(uintptr_t cam_obj, bool fresh) noexcept
     } else {
         if (!g_mb_wrote)
             g_mb_game = cur;
-        const bool accumulating = capture::grab_shooting() && capture::grab_exposure() > 0;
+        const bool accumulating = capture::grab_shooting() && capture::grab_exposure_us() > 0;
         target = accumulating ? 0.0f : static_cast<float>(want);
         g_mb_wrote = true;
     }
     if (cur != target)
         core::guarded_store(cam_obj + kMotionBlur, &target, sizeof target);
 }
+
+// --- Depth of field probe (Hermes 02 Â§2) -----------------------------------------------
+// Aperture and focus reach the camera through two natives: _SET_CAM_FOCUS_DISTANCE writes
+// +0x34C (and +0x350 = 1.0), _SET_CUSTOM_CAM_DOF_PARAMS keeps a 0x70-byte object at +0x280.
+// What the fields mean is not mapped yet, so this logs them every time they change, with the
+// view in use, until the Studio camera's depth of field can be checked against the game's.
+constexpr uint32_t kDofObject = 0x280;
+constexpr uint32_t kDofWindow = 0x330; // +0x330..+0x36F as floats, focus at +0x34C
+uint8_t g_dof_last[0x70 + 0x40 + 8] = {};
+uint32_t g_dof_lines = 0;
+bool g_dof_last_view = false;
+
+void dof_probe(uintptr_t cam_obj, bool fresh) noexcept
+{
+    if (fresh)
+        g_dof_lines = 0;
+    if (g_dof_lines >= 400)
+        return;
+    uint8_t now[sizeof g_dof_last] = {};
+    uintptr_t obj = 0;
+    if (!core::guarded_copy(&obj, cam_obj + kDofObject, sizeof obj))
+        return;
+    std::memcpy(now, &obj, sizeof obj);
+    if (!core::guarded_copy(now + 8, cam_obj + kDofWindow, 0x40))
+        return;
+    if (obj)
+        (void)core::guarded_copy(now + 8 + 0x40, obj, 0x70);
+    if (!fresh && g_dof_last_view == g_fc.on && std::memcmp(now, g_dof_last, sizeof now) == 0)
+        return;
+    std::memcpy(g_dof_last, now, sizeof now);
+    g_dof_last_view = g_fc.on;
+    ++g_dof_lines;
+    float w[16];
+    std::memcpy(w, now + 8, sizeof w);
+    PSP_INFO("dof: %s view, +0x330: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f "
+             "[focus %.3f] | %.3f %.3f %.3f %.3f",
+             g_fc.on ? "studio" : "game", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
+             w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+    if (!obj) {
+        PSP_INFO("dof: no params object at +0x280");
+        return;
+    }
+    const uint8_t* o = now + 8 + 0x40;
+    auto f = [o](uint32_t off) { float v; std::memcpy(&v, o + off, 4); return v; };
+    auto u = [o](uint32_t off) { uint32_t v; std::memcpy(&v, o + off, 4); return v; };
+    PSP_INFO("dof: params %p: +08 %.3f %.3f  +10 %08X  +20 %.3f %.3f %.3f %.3f  +30 %08X  "
+             "+48 %02X %02X %02X  +50 %.3f %.3f %.3f %.3f  +60 %08X  +64 %02X %02X  +68 %08X",
+             reinterpret_cast<void*>(obj), f(0x08), f(0x0C), u(0x10), f(0x20), f(0x24), f(0x28),
+             f(0x2C), u(0x30), o[0x48], o[0x49], o[0x4A], f(0x50), f(0x54), f(0x58), f(0x5C),
+             u(0x60), o[0x64], o[0x65], u(0x68));
+}
+
+// --- Pose-copy scan -----------------------------------------------------------------------
+// Depth of field follows the game camera while the Studio camera is the view, so something
+// the blur is computed from still holds the game's pose. While the Studio camera is on, this
+// looks through the photo camera object for other copies of the game's own pose (the one its
+// update just wrote, before ours replaced it): world position as three floats, the packed
+// position's remainders, and the forward vector. Logged every 2 s, a few times a session.
+ULONGLONG g_scan_at = 0;
+uint32_t g_scan_count = 0;
+
+void pose_copy_scan(uintptr_t cam_obj, const FreeCam& game, bool fresh) noexcept
+{
+    if (fresh)
+        g_scan_count = 0;
+    if (!g_fc.on || g_scan_count >= 8)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_scan_at < 2000)
+        return;
+    g_scan_at = now;
+    ++g_scan_count;
+    constexpr uint32_t kFrom = 0x80, kTo = 0x7400;
+    static float buf[(kTo - kFrom) / 4];
+    if (!core::guarded_copy(buf, cam_obj + kFrom, sizeof buf))
+        return;
+    const auto rem = [](double v) {
+        const double c = std::trunc(v / cam::kCellSize);
+        return v - c * cam::kCellSize;
+    };
+    const double px = game.pos.x, py = game.pos.y, pz = game.pos.z;
+    const double rx = rem(px), ry = rem(py);
+    const double sx = g_fc.pos.x, sy = g_fc.pos.y, sz = g_fc.pos.z;
+    char line[1000];
+    int len = std::snprintf(line, sizeof line,
+                            "posescan #%u: game pos (%.2f, %.2f, %.2f) fwd (%.3f, %.3f, %.3f), studio pos "
+                            "(%.2f, %.2f, %.2f):",
+                            g_scan_count, px, py, pz, game.fwd.x, game.fwd.y, game.fwd.z, sx, sy, sz);
+    int hits = 0;
+    const auto near3 = [&](size_t i, double a, double b, double c, double tol) {
+        return std::fabs(buf[i] - a) < tol && std::fabs(buf[i + 1] - b) < tol &&
+               std::fabs(buf[i + 2] - c) < tol;
+    };
+    for (size_t i = 0; i + 2 < std::size(buf) && hits < 40; ++i) {
+        const uint32_t off = kFrom + static_cast<uint32_t>(i) * 4;
+        const char* what = nullptr;
+        if (near3(i, px, py, pz, 0.05))
+            what = "world";
+        else if (near3(i, rx, ry, pz, 0.05))
+            what = "packed";
+        else if (near3(i, game.fwd.x, game.fwd.y, game.fwd.z, 0.002))
+            what = "fwd";
+        else if (near3(i, sx, sy, sz, 0.05))
+            what = "STUDIOworld";
+        if (!what)
+            continue;
+        ++hits;
+        len += std::snprintf(line + len, sizeof line - static_cast<size_t>(len), " %s@+0x%X", what, off);
+        if (len > static_cast<int>(sizeof line) - 32)
+            break;
+    }
+    PSP_INFO("%s%s", line, hits ? "" : " none");
+}
+
+// --- Autofocus (L3 alone) ---------------------------------------------------------------
+// Photo mode's own L3 action (reset the camera) is not sent, and its prompt reads "Autofocus"
+// (studio/menu.cpp). A press of L3 on its own measures the distance to the player (or their
+// vehicle) along the view and sets Focus Distance to it, on the slider's own steps: the photo
+// state object's slider position (+0x3A8, 0..1 over 0.2..20 m), which the game turns into
+// metres (+0x94) and the photo camera's lens frame (camera +0x4990 -> +0x144) itself, and the
+// script's record for the row, which it pushes again whenever any camera setting changes
+// (found live, Dec 18). So the blur, the focus guide and the slider all follow.
+constexpr uint32_t kFocusSrc = 0x4990; // photo camera: focus distance the game copies each frame
+constexpr double kFocusUp = 0.55; // metres above the entity origin: chest/face height on foot
+constexpr int kFocusCheckFrames = 30;
+
+
+struct Autofocus {
+    bool l3_clean = false; // L3 went down without R3
+    bool l3_down = false;
+    int check_in = 0;      // frames until the follow-up log line
+    float want = 0;
+    int rewrites = 0;      // times the game had put another value back since the press
+};
+Autofocus g_af;
+
+// The photo state object, or 0 when its slot or class does not check out.
+uintptr_t photo_state() noexcept
+{
+    const uintptr_t slot = game::resolved().photo_state;
+    if (!slot)
+        return 0;
+    uintptr_t obj = 0, vt = 0;
+    if (!core::guarded_copy(&obj, slot, sizeof obj) || !obj)
+        return 0;
+    if (!core::guarded_copy(&vt, obj, sizeof vt) ||
+        vt != core::image().at(game::sites::kPhotoStateVtable))
+        return 0;
+    return obj;
+}
+
+void autofocus_frame(const input::Pad& pad, uintptr_t cam_obj, bool fresh) noexcept
+{
+    namespace st = game::sites::state;
+    if (fresh) {
+        g_af = {};
+        studio::menu_session_start();
+    }
+    const bool l3 = (pad.held & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+    const bool r3 = (pad.held & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+    bool fire = false;
+    if (l3 && !g_af.l3_down)
+        g_af.l3_clean = !r3;
+    if (l3 && r3)
+        g_af.l3_clean = false;
+    if (!l3 && g_af.l3_down && g_af.l3_clean)
+        fire = true;
+    if (l3 != g_af.l3_down)
+        PSP_DEBUG("autofocus: L3 %s (R3 %s, clean %d, view %s)", l3 ? "down" : "up", r3 ? "held" : "up",
+                 g_af.l3_clean ? 1 : 0, g_fc.on ? "studio" : "game");
+    g_af.l3_down = l3;
+
+    // The game may put its own value back over ours for a few frames after the press
+    // (the native reset, the menu): hold ours until the follow-up line.
+    if (g_af.check_in > 0) {
+        if (const uintptr_t obj = photo_state()) {
+            const float slider = std::round((g_af.want - st::kFocusMin) /
+                                            (st::kFocusMax - st::kFocusMin) *
+                                            static_cast<float>(studio::kFocusSteps)) /
+                                 static_cast<float>(studio::kFocusSteps);
+            float now = 0;
+            if (core::guarded_copy(&now, obj + st::kFocusSlider, sizeof now) &&
+                std::fabs(now - slider) > 1e-5f) {
+                core::guarded_store(obj + st::kFocusSlider, &slider, sizeof slider);
+                ++g_af.rewrites;
+            }
+        }
+    }
+
+    if (g_af.check_in > 0 && --g_af.check_in == 0) {
+        float cam_focus = 0, metres = 0;
+        core::guarded_copy(&cam_focus, cam_obj + kFocusSrc, sizeof cam_focus);
+        if (const uintptr_t obj = photo_state())
+            core::guarded_copy(&metres, obj + st::kFocusMetres, sizeof metres);
+        PSP_DEBUG("autofocus: %d frames later Focus Distance %.2f m, camera %.2f m (wanted %.2f, "
+                 "put back %d times)",
+                 kFocusCheckFrames, metres, cam_focus, g_af.want, g_af.rewrites);
+    }
+    if (!fire)
+        return;
+
+    const uintptr_t obj = photo_state();
+    if (!obj) {
+        PSP_WARN("autofocus: photo state object not found; focus left alone");
+        return;
+    }
+    FreeCam view = g_fc;
+    if (g_shot.locked && g_view.load(std::memory_order_relaxed) == static_cast<uint8_t>(View::Shot))
+        view = g_shot.pose;
+    else if (!g_fc.on && !read_pose(cam_obj, view)) {
+        PSP_WARN("autofocus: could not read the camera's pose");
+        return;
+    }
+    FollowPose target;
+    if (!follow_read(target)) {
+        PSP_WARN("autofocus: no character to focus on");
+        notice("Autofocus: no character to focus on");
+        return;
+    }
+    const Vec3 aim = to_vec(target.pos) + kWorldUp * kFocusUp;
+    const Vec3 d = aim - view.pos;
+    double dist = dot(d, normalize(view.fwd)); // the focus plane is along the view
+    if (dist < 0.1)
+        dist = std::sqrt(dot(d, d));
+    if (dist < 0.05 || dist > 2000.0) {
+        notice("Autofocus: character is out of range");
+        return;
+    }
+    const float metres = static_cast<float>(
+        std::clamp(dist, static_cast<double>(st::kFocusMin), static_cast<double>(st::kFocusMax)));
+    // On the slider's own steps, so the engine value, the slider and its readout agree.
+    const uint32_t step = static_cast<uint32_t>(std::lround(
+        std::clamp((metres - st::kFocusMin) / (st::kFocusMax - st::kFocusMin), 0.0f, 1.0f) *
+        static_cast<float>(studio::kFocusSteps)));
+    const float slider = static_cast<float>(step) / static_cast<float>(studio::kFocusSteps);
+    float before = 0;
+    core::guarded_copy(&before, obj + st::kFocusMetres, sizeof before);
+    if (!core::guarded_store(obj + st::kFocusSlider, &slider, sizeof slider)) {
+        PSP_WARN("autofocus: could not write the Focus Distance slider");
+        return;
+    }
+    (void)studio::menu_set_focus_step(step);
+    g_af.want = st::kFocusMin + slider * (st::kFocusMax - st::kFocusMin);
+    g_af.check_in = kFocusCheckFrames;
+    g_af.rewrites = 0;
+    char words[48];
+    if (metres < dist - 0.01)
+        std::snprintf(words, sizeof words, "Autofocus - %.2f m (max)", metres);
+    else
+        std::snprintf(words, sizeof words, "Autofocus - %.2f m", metres);
+    notice(words);
+    PSP_INFO("autofocus: %.2f m to the character, Focus Distance %.2f -> %.2f m (slider %.4f)", dist,
+             before, metres, slider);
+}
+
 
 } // namespace
 
@@ -456,9 +723,16 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
                      g_fc.pos.x, g_fc.pos.y, g_fc.pos.z, g_fc.fwd.x, g_fc.fwd.y, g_fc.fwd.z,
                      g_fc.up.x, g_fc.up.y, g_fc.up.z, g_fc.fov, g_fc.handed);
     }
+    g_applied_now = false;
     g_camera_frames.fetch_add(1, std::memory_order_release);
     g_last_frame_ms.store(GetTickCount64(), std::memory_order_relaxed);
     motion_blur_frame(cam_obj, fresh);
+    dof_probe(cam_obj, fresh);
+    {
+        FreeCam game_pose = g_fc;
+        if (read_pose(cam_obj, game_pose))
+            pose_copy_scan(cam_obj, game_pose, fresh);
+    }
     // Published before anything else this frame reads it: the row's value text follows this.
     g_studio_view.store(g_fc.on, std::memory_order_relaxed);
     const double dt = frame_dt();
@@ -513,16 +787,18 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     }
     if (tapped)
         set_studio(!g_fc.on, cam_obj);
+    autofocus_frame(pad, cam_obj, fresh);
 
     // The label in photo mode's top-right corner says which camera you look through.
     {
         char words[48];
-        const uint32_t ms = capture::grab_exposure();
-        char exposure[16] = "";
-        if (ms >= 1000)
-            std::snprintf(exposure, sizeof exposure, " - %u s", ms / 1000);
-        else if (ms > 0)
-            std::snprintf(exposure, sizeof exposure, " - 1/%u s", 1000 / ms);
+        const uint32_t us = capture::grab_exposure_us();
+        char exposure[20] = "";
+        if (us > 0) {
+            char t[16];
+            capture::grab_exposure_words(us, t, sizeof t);
+            std::snprintf(exposure, sizeof exposure, " - %s", t);
+        }
         const capture::OutputFormat fmt = capture::grab_format();
         const ULONGLONG notice_until = g_notice_until;
         if (notice_until && GetTickCount64() < notice_until) {
@@ -562,7 +838,7 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     if (shooting && !s_was_shooting) {
         s_ignore_shot = false;
         FollowPose target;
-        if (g_shot.locked && capture::grab_follow() && capture::grab_exposure() > 0 &&
+        if (g_shot.locked && capture::grab_follow() && capture::grab_exposure_us() > 0 &&
             follow_read(target)) {
             const Vec3 d = g_shot.pose.pos - to_vec(target.pos);
             const double dist = std::sqrt(dot(d, d));
@@ -625,16 +901,9 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
                              : (pad.pressed & XINPUT_GAMEPAD_DPAD_LEFT) ? -1
                                                                          : 0;
         if (step_dir != 0) {
-            constexpr uint32_t kPresets[] = {0, 250, 500, 1000, 2000, 4000};
-            constexpr int n = static_cast<int>(std::size(kPresets));
-            const uint32_t cur = capture::grab_exposure();
-            int at = 0;
-            for (int i = 0; i < n; ++i)
-                if (kPresets[i] == cur)
-                    at = i;
-            const uint32_t next = kPresets[(at + step_dir + n) % n];
-            capture::grab_set_exposure(next);
-            PSP_INFO("exposure: %u ms", next);
+            const uint32_t next = capture::grab_exposure_step(capture::grab_exposure_us(), step_dir);
+            capture::grab_set_exposure_us(next);
+            PSP_INFO("exposure: %u us", next);
         }
     }
 
@@ -769,6 +1038,101 @@ void camera_set_motion_blur(int pct) noexcept
 int camera_motion_blur() noexcept
 {
     return g_mb_pct.load(std::memory_order_relaxed);
+}
+
+
+// --- Driving the update's inputs ----------------------------------------------------------
+// camPhoto::vf32 (0x03222D50, decompile) builds the pose it writes at +0x20..+0x50 from:
+//   +0x3B50  position, packed like +0x50 (the plain path)
+//   +0x35B0  position as world floats (the collision path, pulled back along +0x2F40)
+//   +0x5980  the axis it writes to +0x40 (normalised)
+//   +0x4310  the reference it crosses with that axis for +0x20, then +0x30 = +0x20 x +0x40
+// Depth of field follows the game camera while only the result is overwritten, so the
+// focus is measured from a pose the game computes from these. Writing the Studio pose here
+// before the update moves the camera itself.
+namespace src {
+constexpr uint32_t kPacked = 0x3B50;
+constexpr uint32_t kWorld = 0x35B0;
+constexpr uint32_t kAxis40 = 0x5980;
+constexpr uint32_t kRef = 0x4310;
+} // namespace src
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // padding after the 16-byte-aligned lanes is expected
+struct SourceSave {
+    bool have = false;
+    Lane4 packed, world, axis, ref;
+};
+#pragma warning(pop)
+SourceSave g_src_save;
+int g_drive_source = -1; // -1 = not read yet
+
+bool drive_source_enabled() noexcept
+{
+    if (g_drive_source < 0) {
+        g_drive_source = 1;
+        HMODULE self = nullptr;
+        wchar_t path[MAX_PATH] = {};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&drive_source_enabled), &self) &&
+            GetModuleFileNameW(self, path, MAX_PATH)) {
+            std::wstring ini = path;
+            const size_t dot = ini.find_last_of(L'.');
+            ini = (dot == std::wstring::npos ? ini : ini.substr(0, dot)) + L".ini";
+            g_drive_source = GetPrivateProfileIntW(L"studio", L"drive_source", 1, ini.c_str()) != 0;
+        }
+        PSP_INFO("camera: drive the update's inputs while the Studio/shot camera is the view: %s",
+                 g_drive_source ? "on" : "off ([studio] drive_source=0)");
+    }
+    return g_drive_source == 1;
+}
+
+void camera_pre_update(uintptr_t cam_obj) noexcept
+{
+    if (!drive_source_enabled())
+        return;
+    const bool drive = g_applied_now; // our pose was the view on the last camera frame
+    if (!drive) {
+        if (g_src_save.have) {
+            core::guarded_store(cam_obj + src::kPacked, &g_src_save.packed, sizeof(Lane4));
+            core::guarded_store(cam_obj + src::kWorld, &g_src_save.world, sizeof(Lane4));
+            core::guarded_store(cam_obj + src::kAxis40, &g_src_save.axis, sizeof(Lane4));
+            core::guarded_store(cam_obj + src::kRef, &g_src_save.ref, sizeof(Lane4));
+            g_src_save.have = false;
+            PSP_INFO("camera: game camera inputs put back");
+        }
+        return;
+    }
+    if (!g_src_save.have) {
+        const auto p = core::read<Lane4>(cam_obj + src::kPacked);
+        const auto w = core::read<Lane4>(cam_obj + src::kWorld);
+        const auto a = core::read<Lane4>(cam_obj + src::kAxis40);
+        const auto r = core::read<Lane4>(cam_obj + src::kRef);
+        if (!p || !w || !a || !r)
+            return;
+        g_src_save = {true, *p, *w, *a, *r};
+        PSP_INFO("camera: driving the update's inputs; saved +3B50 (%.2f %.2f %.2f) +35B0 (%.2f %.2f %.2f) "
+                 "+5980 (%.3f %.3f %.3f) +4310 (%.3f %.3f %.3f)",
+                 p->v[0], p->v[1], p->v[2], w->v[0], w->v[1], w->v[2], a->v[0], a->v[1], a->v[2],
+                 r->v[0], r->v[1], r->v[2]);
+    }
+    const FreeCam& fc = g_applied;
+    // Packed position: the same layout and split as +0x50.
+    {
+        const double cx = std::trunc(fc.pos.x / cam::kCellSize);
+        const double cy = std::trunc(fc.pos.y / cam::kCellSize);
+        if (std::fabs(cx) <= 32767.0 && std::fabs(cy) <= 32767.0) {
+            const PackedPos packed{static_cast<float>(fc.pos.x - cx * cam::kCellSize),
+                                   static_cast<float>(fc.pos.y - cy * cam::kCellSize),
+                                   static_cast<float>(fc.pos.z), static_cast<int16_t>(cx),
+                                   static_cast<int16_t>(cy)};
+            core::guarded_store(cam_obj + src::kPacked, &packed, sizeof packed);
+        }
+    }
+    write_vec(cam_obj, src::kWorld, fc.pos, g_src_save.world.v[3]);
+    write_vec(cam_obj, src::kAxis40, fc.up, g_src_save.axis.v[3]);
+    write_vec(cam_obj, src::kRef, fc.fwd, g_src_save.ref.v[3]);
 }
 
 } // namespace game

@@ -26,6 +26,7 @@ struct Resolved {
     uintptr_t time_scale_lock = 0;
     uintptr_t main_clock = 0;   // clock block, f32 dt s at +0x0C
     uintptr_t render_clock = 0; // clock block, f32 dt s at +0x0C
+    uintptr_t photo_state = 0;  // void** (slot holding the photo state object)
 };
 
 // Checks all sites against the bound image and logs each result.

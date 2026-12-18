@@ -187,6 +187,9 @@ inline constexpr uint32_t kEffectsKeys[] = {
 //   0x50535002 "Game"/"Studio"   the row's value, live (a buffer this module rewrites)
 constexpr uint32_t kRowLabelKey = 0x5053'5001;
 constexpr uint32_t kRowValueKey = 0x5053'5002;
+// The prompt bar's "Reset Camera" text key, served as "Autofocus".
+constexpr uint32_t kResetCameraKey = 0xFD34'B43F;
+constexpr char kResetCameraWords[] = "Autofocus";
 
 using GetDescFn = void*(void* self);
 using DeepCloneFn = uint8_t(void* src, void* desc, void** out, void* registry);
@@ -322,9 +325,19 @@ bool has_our_row(uintptr_t list) noexcept
 
 // Calls the original, records what it saw, then appends the Studio row to photo mode's
 // menu list when this is that list.
+// The walk in observe() is diagnostics only (DEBUG lines). It reads child pointers of every
+// list-like widget the game refills, and on screens like the map many of those are stale:
+// each bad read is an access violation the host logs with a full stack, 100-200 of them in
+// a burst (2026-12-17 launcher log, 270 ms frames). Off unless mapping widgets again.
+constexpr bool kObserveRefills = false;
+
 void refill_detour(void* self)
 {
     g_refill_orig(self);
+    if (!kObserveRefills) {
+        g_refills.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     __try {
         observe(self);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -469,7 +482,7 @@ constexpr ExtraSpec kExtraSpecs[kExtras] = {
     {0x5053'5011, 0x5053'5021, "Save as",
      "Choose the file type photos are saved as. RAW keeps the full light range for editing."},
     {0x5053'5012, 0x5053'5022, "Exposure",
-     "Keep the shutter open while the world moves. Moving things blur along their path."},
+     "Shutter time. Fast (1/8000 s) freezes motion; slow lets moving things blur along their path."},
     {0x5053'5013, 0x5053'5023, "Shot Camera",
      "Lock the camera's current spot as the shot. Photos are then taken from there."},
     {0x5053'5014, 0x5053'5024, "Super Resolution",
@@ -541,6 +554,9 @@ const char* lookup_detour(void* ctx, uint32_t key, uint32_t flag)
         return kRowLabelWords;
     if (key == kRowValueKey)
         return g_value_words;
+    // Photo mode's "Reset Camera" prompt: L3 autofocuses instead (game/camera.cpp).
+    if (key == kResetCameraKey)
+        return kResetCameraWords;
     {
         bool value = false;
         const int x = extra_of_key(key, value);
@@ -622,6 +638,8 @@ constexpr uint32_t kLastTabCount = 6;
 constexpr bool kAppendLastTab = true;
 void append_last_tab(void* controller, uintptr_t list, void* item) noexcept;
 void add_studio_row(void* controller, uintptr_t list, void* item) noexcept;
+
+constexpr uint32_t kPhotoScriptHash = 0xE1B6'886F;
 
 uintptr_t build_detour(void* controller, void* list, void* item, uint32_t index)
 {
@@ -1159,16 +1177,9 @@ void extra_words(uint32_t i, char* out) noexcept
     case Extra::SaveAs:
         std::snprintf(out, kValueCap, "%s", capture::grab_format_name(capture::grab_format()));
         break;
-    case Extra::Exposure: {
-        const uint32_t ms = capture::grab_exposure();
-        if (ms == 0)
-            std::snprintf(out, kValueCap, "Off");
-        else if (ms >= 1000)
-            std::snprintf(out, kValueCap, "%u s", ms / 1000);
-        else
-            std::snprintf(out, kValueCap, "1/%u s", 1000 / ms);
+    case Extra::Exposure:
+        capture::grab_exposure_words(capture::grab_exposure_us(), out, kValueCap);
         break;
-    }
     case Extra::ShotCamera:
         std::snprintf(out, kValueCap, "%s", game::camera_shot_locked() ? "Locked" : "Not set");
         break;
@@ -1223,16 +1234,9 @@ void step_extra(uint32_t i, int dir, uintptr_t cam_obj) noexcept
         break;
     }
     case Extra::Exposure: {
-        constexpr uint32_t kPresets[] = {0, 250, 500, 1000, 2000, 4000};
-        constexpr int n = static_cast<int>(std::size(kPresets));
-        const uint32_t cur = capture::grab_exposure();
-        int at = 0;
-        for (int k = 0; k < n; ++k)
-            if (kPresets[k] == cur)
-                at = k;
-        const uint32_t next = kPresets[(at + dir + n) % n];
-        capture::grab_set_exposure(next);
-        PSP_INFO("studio row: exposure %u ms", next);
+        const uint32_t next = capture::grab_exposure_step(capture::grab_exposure_us(), dir);
+        capture::grab_set_exposure_us(next);
+        PSP_INFO("studio row: exposure %u us", next);
         break;
     }
     case Extra::ShotCamera:
@@ -1690,8 +1694,90 @@ int32_t menu_key_store(void* dst, uint32_t before, uint32_t wanted, int32_t resu
     return before == ours ? 1 : 2;
 }
 
+// --- Photo mode's camera reset, and autofocus on the Focus Distance slider ---------------
+// A prompt-bar action or a menu row is an input-message object that, on its button, sends the
+// photo-mode script an event through its send call (class vf9, 0x22F8EB0): +0x8 the channel
+// (the photo-mode script's name hash), +0x10 the event, then (a2, a3 = the widget, a4 = the
+// input) and a5, a value. The camera reset sends RESET_CAMERA. A slider row sends its row index
+// as the event and a5 = the step change (+1 / -1); the script moves the row by that much, clamps
+// it, and pushes the result to the slider, its readout and the camera (found live, Dec 18).
+// The reset's button (L3 on a pad) is Autofocus now: its event is not sent; instead autofocus
+// sends the Focus Distance row's event through the same call, as two step changes (all the
+// way down, then up to the wanted step), so the script itself moves the slider.
+constexpr uint32_t kEventSendRva = 0x022F'8EB0;
+inline constexpr uint8_t kEventSendBytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57,
+                                              0x55, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B};
+constexpr uint32_t kResetCameraEvent = 0xCA85'07D9; // joaat("RESET_CAMERA")
+constexpr uint32_t kFocusRowEvent = 0x11;            // the Camera tab's Focus Distance row
+using EventSendFn = int32_t(void* self, uint64_t a2, void* a3, uint32_t a4, uint32_t a5);
+EventSendFn* g_event_send_orig = nullptr;
+std::atomic<uint32_t> g_resets_blocked{0};
+
+// The last photo-mode send seen this session: its object (copied) and arguments. Only the
+// thread that sent it uses it.
+struct SendCtx {
+    alignas(16) uint8_t obj[0x40];
+    uint64_t a2;
+    void* a3;
+    uint32_t a4;
+    DWORD tid;
+    bool valid;
+};
+SendCtx g_send{};
+std::atomic<uint32_t> g_pending_focus{0}; // wanted step + 1, sent at the next chance
+std::atomic<uint32_t> g_session{0};
+uint32_t g_send_session = 0;
+
+bool send_focus_step(uint32_t step) noexcept
+{
+    if (!g_send.valid || g_send.tid != GetCurrentThreadId() ||
+        g_send_session != g_session.load(std::memory_order_relaxed))
+        return false;
+    alignas(16) uint8_t obj[sizeof g_send.obj];
+    std::memcpy(obj, g_send.obj, sizeof obj);
+    const uint32_t ev = kFocusRowEvent, zero = 0;
+    std::memcpy(obj + 0x10, &ev, 4);
+    std::memcpy(obj + 0x14, &zero, 4);
+    __try {
+        g_event_send_orig(obj, g_send.a2, g_send.a3, g_send.a4, static_cast<uint32_t>(-static_cast<int32_t>(studio::kFocusSteps)));
+        g_event_send_orig(obj, g_send.a2, g_send.a3, g_send.a4, step);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        PSP_WARN("autofocus: Focus Distance event faulted");
+        g_send.valid = false;
+        return false;
+    }
+    PSP_DEBUG("autofocus: Focus Distance slider moved to step %u", step);
+    return true;
+}
+
+int32_t event_send_detour(void* self, uint64_t a2, void* a3, uint32_t a4, uint32_t a5)
+{
+    const auto o = reinterpret_cast<uintptr_t>(self);
+    if (peek(o + 0x8) != kPhotoScriptHash)
+        return g_event_send_orig(self, a2, a3, a4, a5);
+    if (core::guarded_copy(g_send.obj, o, sizeof g_send.obj)) {
+        g_send.a2 = a2;
+        g_send.a3 = a3;
+        g_send.a4 = a4;
+        g_send.tid = GetCurrentThreadId();
+        g_send.valid = true;
+        g_send_session = g_session.load(std::memory_order_relaxed);
+    }
+    if (peek(o + 0x10) == kResetCameraEvent) {
+        if (g_resets_blocked.fetch_add(1, std::memory_order_relaxed) < 3)
+            PSP_INFO("autofocus: photo mode's camera reset not sent (its button is Autofocus)");
+        if (const uint32_t pend = g_pending_focus.exchange(0, std::memory_order_relaxed))
+            send_focus_step(pend - 1);
+        return 0;
+    }
+    return g_event_send_orig(self, a2, a3, a4, a5);
+}
+
 bool menu_install() noexcept
 {
+    if (!core::hook("prompt event send", kEventSendRva, &event_send_detour, &g_event_send_orig,
+                    kEventSendBytes))
+        PSP_WARN("autofocus: prompt event send does not match this build; L3 still resets the camera");
     if (!core::hook("list refill", kRefillRva, &refill_detour, &g_refill_orig, kRefillBytes)) {
         PSP_WARN("studio menu: list refill does not match this build; rows are not mapped");
         return false;
@@ -1845,6 +1931,25 @@ void menu_report() noexcept
         }
         PSP_INFO("studio row: above the list%s", line);
     }
+}
+
+bool menu_set_focus_step(uint32_t step) noexcept
+{
+    if (step > kFocusSteps)
+        step = kFocusSteps;
+    if (send_focus_step(step))
+        return true;
+    // Not on the menu's thread (or nothing sent yet): the next send on it carries it.
+    g_pending_focus.store(step + 1, std::memory_order_relaxed);
+    PSP_DEBUG("autofocus: Focus Distance step %u queued for the menu's thread (this tid %lu, menu %lu)",
+             step, GetCurrentThreadId(), g_send.valid ? g_send.tid : 0ul);
+    return false;
+}
+
+void menu_session_start() noexcept
+{
+    g_session.fetch_add(1, std::memory_order_relaxed);
+    g_pending_focus.store(0, std::memory_order_relaxed);
 }
 
 } // namespace studio

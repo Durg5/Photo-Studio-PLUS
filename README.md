@@ -19,16 +19,20 @@ game's own photo mode, inside the game's own menu.
 
 ## Features
 
-- **Long exposure.** The world keeps running for the exposure time and every frame is
-  averaged into one picture: light trails, motion blur, moving traffic. Works on foot and in
-  vehicles.
+- **Shutter speeds from 1/8000 s to 8 s.** For a slow shutter the world keeps running for
+  the exposure time and every frame is averaged into one picture: light trails, motion blur,
+  moving traffic. Works on foot and in vehicles. Shutters under 1 ms freeze the moment as a
+  still frame.
 - **Follow player.** During a long exposure the camera rides along with the player, so the
   player stays sharp while the scene streaks past. Afterwards the camera stays with the
   player.
 - **Super resolution.** Sub-pixel camera shifts are joined into a picture up to 4x the screen
   size.
 - **Studio camera and shot camera.** A free camera with photo-mode style controls, plus a
-  camera you can lock in place and take the photo from.
+  camera you can lock in place and take the photo from. Photo mode's Aperture, Focus
+  Distance and Depth of Field work on the Studio camera too.
+- **Autofocus.** Click the left stick (L3) and the focus jumps to your character. It
+  replaces photo mode's own Reset Camera, whose prompt now reads "Autofocus".
 - **PNG, JPG and DNG (RAW) output.** Each PNG and JPG records its settings and outcome
   (exposure, frames, super resolution, camera, and so on) inside the file.
 
@@ -45,7 +49,7 @@ tab:
 |---|---|
 | Studio Camera | Which camera you look through: Game, Studio or Shot |
 | Save as | PNG, JPG, RAW + PNG or RAW + JPG |
-| Exposure | Off, 1/4 s, 1/2 s, 1 s, 2 s or 4 s |
+| Exposure | Off, or a shutter time from 1/8000 s to 8 s |
 | Shot Camera | Not set or Locked |
 | Super Resolution | Off, 2x, 3x or 4x |
 | Follow Player | Off or On: the camera rides along with the player during a long exposure |
@@ -75,6 +79,7 @@ other button. While R3 is held, the d-pad and bumpers don't move photo mode's me
 
 | Control | Does |
 |---|---|
+| L3 (click the left stick, tap) | Autofocus: set Focus Distance to your character (in place of photo mode's Reset Camera) |
 | L3 + R3 (click both sticks, tap) | Switch between the game's camera and the Studio camera |
 | L3 + R3 (click both sticks, hold) | Lock the shot camera where you're looking; hold again to unlock |
 | Hold R3 + RB / LB | Change the output format (PNG, JPG, RAW + PNG) |
@@ -86,12 +91,18 @@ other button. While R3 is held, the d-pad and bumpers don't move photo mode's me
 |---|---|
 | Left stick | Up/down: move toward / away from what the camera looks at. Left/right: slide sideways |
 | Right stick | Look around |
-| RT / LT | Zoom in / out |
+| RT / LT | Zoom in / out (field of view 1° to 130°; the harder you pull, the faster it zooms) |
 | Hold R3 + left stick up/down | Rise / lower |
 | Hold R3 + d-pad up / down | Move faster / slower (each press doubles or halves) |
 | Hold R3 + d-pad right / left | Longer / shorter exposure |
 
 Everything above can also be set from the rows in the Overlays tab, except camera speed.
+
+### Known issues
+
+- After an autofocus, photo mode's Focus Distance row may still show its old distance, and
+  changing another camera setting (Aperture, for example) can put the focus back to the
+  row's value. Press L3 again, or set Focus Distance on the row.
 
 ### Extra settings
 
@@ -119,7 +130,7 @@ Photo Studio PLUS is a VISE plugin, so VISE must be installed in your runner fir
    - if your runner's launcher has a **Mods > VISE** section, install VISE from there, or
    - download `VISE-Runner-Bundle-*-windows-x64.zip` from the
      [VISE releases](https://github.com/letilav0/VISE/releases/latest), extract it and run
-     its `Install-VISE.cmd`.
+     its `Install-VISE.cmd`. Tested with VISE 0.8.
 2. **Install Photo Studio PLUS.** Download the latest `PhotoStudioPlus-v*.zip` from this
    repository's releases, extract it, and double-click `Install-PhotoStudioPlus.cmd`. Paste
    your runner folder (the folder that holds the runner's `.exe`) when it asks. It checks

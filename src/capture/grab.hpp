@@ -34,11 +34,21 @@ OutputFormat grab_format() noexcept;
 const char* grab_format_name(OutputFormat f) noexcept;
 constexpr uint32_t kFormatCount = 4;
 
-// Exposure for the next photos, in milliseconds. 0 = a single frame. Above 0 the
-// world is let run for that long (even while photo mode holds it) and every frame
-// shown meanwhile is averaged into the photo.
-void grab_set_exposure(uint32_t ms) noexcept;
-uint32_t grab_exposure() noexcept;
+// Shutter time for the next photos, in microseconds. 0 = a single frame. Above 0 the
+// world is let run for that much game time (even while photo mode holds it) and every
+// frame shown meanwhile is averaged into the photo. Short times (1/8000 s and up) slow
+// the world down instead, so a fast shutter still gets many frames of a tiny slice.
+void grab_set_exposure_us(uint32_t us) noexcept;
+uint32_t grab_exposure_us() noexcept;
+
+// The shutter times the rows and R3 + d-pad step through, Off first.
+inline constexpr uint32_t kExposurePresetsUs[] = {
+    0,       125,     250,     500,     1000,    2000,    4000,    8000,     16667,
+    33333,   66667,   125000,  250000,  500000,  1000000, 2000000, 4000000, 8000000};
+// One step along kExposurePresetsUs from `us` (wraps at the ends).
+uint32_t grab_exposure_step(uint32_t us, int dir) noexcept;
+// Words for a shutter time: "Off", "1/250 s", "2 s".
+void grab_exposure_words(uint32_t us, char* out, unsigned cap) noexcept;
 
 // Super resolution factor for the next photos: 1 = screen size, 2..4 = the picture rendered
 // that many times wider and taller as one view (no tiles): frames rendered without temporal

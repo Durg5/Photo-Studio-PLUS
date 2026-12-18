@@ -58,6 +58,7 @@ inline constexpr uint8_t op_mov_al_byte[] = {0x8A, 0x05};
 inline constexpr uint8_t op_vmovss[] = {0xC5, 0xFA, 0x10, 0x35};
 inline constexpr uint8_t op_cmp_byte_imm[] = {0x80, 0x3D};
 inline constexpr uint8_t op_lea_rcx[] = {0x48, 0x8D, 0x0D};
+inline constexpr uint8_t op_mov_rax[] = {0x48, 0x8B, 0x05};
 // The upscaler API's dispatch import thunk: jmp [import slot], then int3 padding.
 inline constexpr uint8_t upscale_dispatch[] = {0xFF, 0x25, 0x22, 0x40, 0x85, 0x00, 0xCC, 0xCC,
                                                0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
@@ -109,10 +110,14 @@ inline constexpr Anchor kTimeScale{"time-scale channel 0", 0x03E9'57D1, bytes::o
 // clock (scaled, only while the world runs) and the render clock (unscaled, every pass).
 inline constexpr Anchor kMainClock{"main game clock", 0x0222'6741, bytes::op_lea_rcx, 3, 7, 0x0ABB'EF40};
 inline constexpr Anchor kRenderClock{"render clock", 0x0222'67BF, bytes::op_lea_rcx, 3, 7, 0x0A94'3788};
+// Photo mode's state object (one per session, its class vtable kPhotoStateVtable): the
+// getter is `mov rax, [rip+disp]; ret`, and the slot holds the object pointer.
+inline constexpr Anchor kPhotoState{"photo state object", 0x04E6'BE00, bytes::op_mov_rax, 3, 7, 0x098C'14C8};
 inline constexpr Anchor kTimeScaleLock{"time-scale lock", 0x03E9'57B9, bytes::op_cmp_byte_imm, 2, 7, 0x098F'8278};
 
 // Plain constants.
 inline constexpr uint32_t kCamVtable = 0x063D'96D0;       // photo camera class vtable (rva)
+inline constexpr uint32_t kPhotoStateVtable = 0x063D'97E0; // photo state object vtable (rva)
 inline constexpr uint32_t kPhotoModeScript = 0xE1B6'886F; // joaat of photo mode's script name
 
 // Photo camera object layout (all written by the camera update, read back by rendering).
@@ -128,6 +133,17 @@ inline constexpr float kCellSize = 32.0f;
 inline constexpr float kFovMin = 1.0f;
 inline constexpr float kFovMax = 130.0f;
 } // namespace cam
+
+// Photo state object layout (the menu's own values).
+namespace state {
+// Focus Distance, metres, and the menu slider's position behind it, 0..1 over
+// [kFocusMin, kFocusMax]. The slider position is the source: the metres and the photo
+// camera's lens frame follow it.
+inline constexpr uint32_t kFocusMetres = 0x94;  // f32
+inline constexpr uint32_t kFocusSlider = 0x3A8; // f32
+inline constexpr float kFocusMin = 0.2f;
+inline constexpr float kFocusMax = 20.0f;
+} // namespace state
 
 // Script thread object layout.
 inline constexpr uint32_t kThreadScriptHash = 0x2B8;
