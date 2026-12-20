@@ -809,6 +809,7 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
                       g_shot.locked ? " - shot locked" : "", exposure,
                       fmt == capture::OutputFormat::DngPng  ? " - RAW+PNG"
                       : fmt == capture::OutputFormat::DngJpg ? " - RAW+JPG"
+                      : fmt == capture::OutputFormat::Dng    ? " - RAW"
                       : fmt == capture::OutputFormat::Jpg    ? " - JPG"
                                                             : "");
         text_label_set(words);

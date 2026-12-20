@@ -48,7 +48,7 @@ tab:
 | Row | Values |
 |---|---|
 | Studio Camera | Which camera you look through: Game, Studio or Shot |
-| Save as | PNG, JPG, RAW + PNG or RAW + JPG |
+| Save as | PNG, JPG, RAW + PNG, RAW + JPG or RAW only |
 | Exposure | Off, or a shutter time from 1/8000 s to 8 s |
 | Shot Camera | Not set or Locked |
 | Super Resolution | Off, 2x, 3x or 4x |

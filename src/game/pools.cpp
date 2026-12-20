@@ -12,7 +12,10 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cwctype>
+#include <string>
 
 namespace game {
 namespace {
@@ -24,7 +27,11 @@ constexpr uint32_t kTreePoolRva = 0x098C'C210;
 constexpr uint32_t kStride = 48;
 // The tree packs a root index in 18 bits (0x3E42B70), so capacity must stay under 262144:
 // 104000 x 2 fits, x8 broke it (startup assert).
-constexpr uint32_t kGrow = 2;
+constexpr uint32_t kMaxNodes = 0x40000u;
+// Profiles with the big memory budget (Series X / PS5 Pro) ask for 104000 nodes; Series S
+// asks for 70000 and asserts ~1 s into the login slideshow if its pool is doubled (Dec 20).
+constexpr uint32_t kFullBudgetNodes = 100000;
+constexpr uint32_t kAutoGrowPercent = 200;
 
 inline constexpr uint8_t kCtorBytes[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
                                          0xEC, 0x20, 0x44, 0x89, 0xC5, 0x89, 0xD7, 0x8B};
@@ -32,15 +39,65 @@ inline constexpr uint8_t kCtorBytes[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x4
 using CtorFn = void(void* pool, uint32_t capacity, uint32_t stride);
 CtorFn* g_ctor_orig = nullptr;
 
+// PhotoStudioPlus.ini next to the plugin. `world_pool_percent` under [pools]:
+// 0 = auto (default), otherwise 100..500 = that share of the game's own pool size.
+UINT ini_pool_percent() noexcept
+{
+    HMODULE self = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&ini_pool_percent), &self) ||
+        !GetModuleFileNameW(self, path, MAX_PATH))
+        return 0;
+    std::wstring p = path;
+    const size_t dot = p.find_last_of(L'.');
+    p = (dot == std::wstring::npos ? p : p.substr(0, dot)) + L".ini";
+    return GetPrivateProfileIntW(L"pools", L"world_pool_percent", 0, p.c_str());
+}
+
+// The runner passes the console profile on the command line (`--console series-s`).
+bool low_memory_profile_cmdline() noexcept
+{
+    const wchar_t* cmd = GetCommandLineW();
+    if (!cmd)
+        return false;
+    std::wstring c = cmd;
+    for (auto& ch : c)
+        ch = static_cast<wchar_t>(towlower(ch));
+    return c.find(L"series-s") != std::wstring::npos || c.find(L"lockhart") != std::wstring::npos;
+}
+
+uint32_t grown_capacity(uint32_t capacity) noexcept
+{
+    const UINT ini = ini_pool_percent();
+    const bool low_cmd = low_memory_profile_cmdline();
+    const bool low_size = capacity < kFullBudgetNodes;
+    UINT percent;
+    const char* why;
+    if (ini != 0) {
+        percent = std::clamp<UINT>(ini, 100, 500);
+        why = "ini world_pool_percent";
+    } else if (low_cmd || low_size) {
+        percent = 100;
+        why = low_cmd ? "auto: Series S profile, stock size" : "auto: small-budget profile, stock size";
+    } else {
+        percent = kAutoGrowPercent;
+        why = "auto: full-budget profile";
+    }
+    uint64_t want = uint64_t{capacity} * percent / 100;
+    if (want >= kMaxNodes)
+        want = kMaxNodes - 1;
+    PSP_INFO("pools: world tree pool %u -> %u nodes (%s)", capacity, static_cast<uint32_t>(want), why);
+    return static_cast<uint32_t>(want);
+}
+
 void ctor_detour(void* pool, uint32_t capacity, uint32_t stride)
 {
     const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
     const uintptr_t create = core::image().at(kCreateRva);
-    if (stride == kStride && ret >= create && ret < create + kCreateLen && capacity > 0 &&
-        capacity * kGrow < 0x40000u) {
-        PSP_INFO("pools: world tree pool %u -> %u nodes", capacity, capacity * kGrow);
-        capacity *= kGrow;
-    }
+    if (stride == kStride && ret >= create && ret < create + kCreateLen && capacity > 0)
+        capacity = grown_capacity(capacity);
     g_ctor_orig(pool, capacity, stride);
 }
 

@@ -24,15 +24,16 @@ uint64_t grab_capture_start() noexcept;
 bool grab_capture_done(uint64_t ticket) noexcept;
 
 // What a photo is saved as. Dng* write a linear raw (for a raw converter) and the matching
-// display file beside it under the same name.
-enum class OutputFormat : uint8_t { Png, Jpg, DngPng, DngJpg };
+// display file beside it under the same name; Dng alone writes only the raw. Dng is last so
+// a saved format number keeps its meaning.
+enum class OutputFormat : uint8_t { Png, Jpg, DngPng, DngJpg, Dng };
 void grab_set_format(OutputFormat f) noexcept;
 OutputFormat grab_format() noexcept;
 
 // Short words for a format, and how many formats there are ("PNG", "JPG", "RAW + PNG",
-// "RAW + JPG"), for the row that picks one.
+// "RAW + JPG", "RAW"), for the row that picks one.
 const char* grab_format_name(OutputFormat f) noexcept;
-constexpr uint32_t kFormatCount = 4;
+constexpr uint32_t kFormatCount = 5;
 
 // Shutter time for the next photos, in microseconds. 0 = a single frame. Above 0 the
 // world is let run for that much game time (even while photo mode holds it) and every

@@ -480,7 +480,7 @@ struct ExtraSpec {
 };
 constexpr ExtraSpec kExtraSpecs[kExtras] = {
     {0x5053'5011, 0x5053'5021, "Save as",
-     "Choose the file type photos are saved as. RAW keeps the full light range for editing."},
+     "Choose the file type photos are saved as. RAW keeps the full light range for editing; RAW alone skips the PNG/JPG."},
     {0x5053'5012, 0x5053'5022, "Exposure",
      "Shutter time. Fast (1/8000 s) freezes motion; slow lets moving things blur along their path."},
     {0x5053'5013, 0x5053'5023, "Shot Camera",

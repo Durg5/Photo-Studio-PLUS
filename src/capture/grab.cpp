@@ -988,7 +988,8 @@ void save_one(Device& dev, HWND hwnd)
     }
     char narrow[MAX_PATH * 2] = {};
 
-    if (format == OutputFormat::DngPng || format == OutputFormat::DngJpg) {
+    if (format == OutputFormat::DngPng || format == OutputFormat::DngJpg ||
+        format == OutputFormat::Dng) {
         // The raw gets the linear picture itself, before any tone mapping.
         const std::wstring dng_path = png_path.substr(0, png_path.size() - 3) + L"dng";
         DngShot shot;
@@ -1007,6 +1008,8 @@ void save_one(Device& dev, HWND hwnd)
             PSP_INFO("photo saved: %ux%u raw %s", w, h, narrow);
         else
             PSP_WARN("photo: could not write the DNG %s", narrow);
+        if (format == OutputFormat::Dng)
+            return; // raw only: no display file
     }
 
     PSP_INFO("photo: encoding %ux%u", w, h);
@@ -1145,6 +1148,7 @@ const char* grab_format_name(OutputFormat f) noexcept
     case OutputFormat::Jpg: return "JPG";
     case OutputFormat::DngPng: return "RAW + PNG";
     case OutputFormat::DngJpg: return "RAW + JPG";
+    case OutputFormat::Dng: return "RAW";
     }
     return "PNG";
 }
