@@ -5,13 +5,16 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/settings.hpp"
 #include "game/follow.hpp"
+#include "game/lens_range.hpp"
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
 #include "game/timeflow.hpp"
 #include "input/pad.hpp"
 #include "input/pad_mask.hpp"
 #include "studio/menu.hpp"
+#include "studio/overlay.hpp"
 
 #include <windows.h>
 
@@ -414,7 +417,6 @@ bool set_studio(bool on, uintptr_t cam_obj) noexcept
 // frame logs it. -1 = the game's own value (nothing written). During a long exposure the
 // strength is 0, so each averaged frame stays sharp and the average does the blurring.
 constexpr uint32_t kMotionBlur = 0xC0;
-std::atomic<int> g_mb_pct{-1};
 float g_mb_game = 0.0f;  // the game's value before our first write this session
 bool g_mb_wrote = false;
 
@@ -431,7 +433,7 @@ void motion_blur_frame(uintptr_t cam_obj, bool fresh) noexcept
     }
     if (!(cur >= 0.0f && cur <= 100.0f))
         return; // not a strength: leave the field alone
-    const int want = g_mb_pct.load(std::memory_order_relaxed);
+    const int want = core::setting(core::Setting::MotionBlur);
     float target = 0.0f;
     if (want < 0) {
         if (!g_mb_wrote)
@@ -565,11 +567,11 @@ void pose_copy_scan(uintptr_t cam_obj, const FreeCam& game, bool fresh) noexcept
 // --- Autofocus (L3 alone) ---------------------------------------------------------------
 // Photo mode's own L3 action (reset the camera) is not sent, and its prompt reads "Autofocus"
 // (studio/menu.cpp). A press of L3 on its own measures the distance to the player (or their
-// vehicle) along the view and sets Focus Distance to it, on the slider's own steps: the photo
-// state object's slider position (+0x3A8, 0..1 over 0.2..20 m), which the game turns into
-// metres (+0x94) and the photo camera's lens frame (camera +0x4990 -> +0x144) itself, and the
-// script's record for the row, which it pushes again whenever any camera setting changes
-// (found live, Dec 18). So the blur, the focus guide and the slider all follow.
+// vehicle) along the view and sets Focus Distance to it: the photo state object's slider
+// position (+0x3A8, 0..1 over the range lens_range.cpp keeps), which the game turns into
+// metres (+0x94) and the photo camera's lens frame (camera +0x4990 -> +0x144) itself. The
+// script has its own copy and sends it again whenever any camera setting changes;
+// lens_range.cpp keeps that copy, and the row, in step.
 constexpr uint32_t kFocusSrc = 0x4990; // photo camera: focus distance the game copies each frame
 constexpr double kFocusUp = 0.55; // metres above the entity origin: chest/face height on foot
 constexpr int kFocusCheckFrames = 30;
@@ -580,6 +582,7 @@ struct Autofocus {
     bool l3_down = false;
     int check_in = 0;      // frames until the follow-up log line
     float want = 0;
+    bool hold = false;     // the script could not be told: hold the value for those frames
     int rewrites = 0;      // times the game had put another value back since the press
 };
 Autofocus g_af;
@@ -604,7 +607,7 @@ void autofocus_frame(const input::Pad& pad, uintptr_t cam_obj, bool fresh) noexc
     namespace st = game::sites::state;
     if (fresh) {
         g_af = {};
-        studio::menu_session_start();
+        lens_range_session_start();
     }
     const bool l3 = (pad.held & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
     const bool r3 = (pad.held & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
@@ -620,14 +623,11 @@ void autofocus_frame(const input::Pad& pad, uintptr_t cam_obj, bool fresh) noexc
                  g_af.l3_clean ? 1 : 0, g_fc.on ? "studio" : "game");
     g_af.l3_down = l3;
 
-    // The game may put its own value back over ours for a few frames after the press
-    // (the native reset, the menu): hold ours until the follow-up line.
-    if (g_af.check_in > 0) {
+    // Without the hand-over to the script, the game may put its own value back over ours for
+    // a few frames after the press: hold ours until the follow-up line.
+    if (g_af.check_in > 0 && g_af.hold) {
         if (const uintptr_t obj = photo_state()) {
-            const float slider = std::round((g_af.want - st::kFocusMin) /
-                                            (st::kFocusMax - st::kFocusMin) *
-                                            static_cast<float>(studio::kFocusSteps)) /
-                                 static_cast<float>(studio::kFocusSteps);
+            const float slider = lens_focus_slider(g_af.want);
             float now = 0;
             if (core::guarded_copy(&now, obj + st::kFocusSlider, sizeof now) &&
                 std::fabs(now - slider) > 1e-5f) {
@@ -676,21 +676,22 @@ void autofocus_frame(const input::Pad& pad, uintptr_t cam_obj, bool fresh) noexc
         notice("Autofocus: character is out of range");
         return;
     }
-    const float metres = static_cast<float>(
-        std::clamp(dist, static_cast<double>(st::kFocusMin), static_cast<double>(st::kFocusMax)));
-    // On the slider's own steps, so the engine value, the slider and its readout agree.
-    const uint32_t step = static_cast<uint32_t>(std::lround(
-        std::clamp((metres - st::kFocusMin) / (st::kFocusMax - st::kFocusMin), 0.0f, 1.0f) *
-        static_cast<float>(studio::kFocusSteps)));
-    const float slider = static_cast<float>(step) / static_cast<float>(studio::kFocusSteps);
-    float before = 0;
+    const float metres = static_cast<float>(std::clamp(
+        dist, static_cast<double>(lens_focus_min()), static_cast<double>(lens_focus_max())));
+    const float slider = lens_focus_slider(metres);
+    float before = 0, slider_before = 0;
     core::guarded_copy(&before, obj + st::kFocusMetres, sizeof before);
+    if (!core::guarded_copy(&slider_before, obj + st::kFocusSlider, sizeof slider_before)) {
+        PSP_WARN("autofocus: could not read the Focus Distance slider");
+        return;
+    }
+    // Before the write: a send in between would put the old focus back over it.
+    g_af.hold = !lens_focus_handover(slider, slider_before);
     if (!core::guarded_store(obj + st::kFocusSlider, &slider, sizeof slider)) {
         PSP_WARN("autofocus: could not write the Focus Distance slider");
         return;
     }
-    (void)studio::menu_set_focus_step(step);
-    g_af.want = st::kFocusMin + slider * (st::kFocusMax - st::kFocusMin);
+    g_af.want = metres;
     g_af.check_in = kFocusCheckFrames;
     g_af.rewrites = 0;
     char words[48];
@@ -736,10 +737,13 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     // Published before anything else this frame reads it: the row's value text follows this.
     g_studio_view.store(g_fc.on, std::memory_order_relaxed);
     const double dt = frame_dt();
-    const input::Pad pad = input::pad_poll();
+    input::Pad pad = input::pad_poll();
     // Photo mode's menu rows: which one is selected, its left/right presses, its value text.
     // Runs first so the row can add the inputs it owns to this frame's mask.
-    const uint32_t menu_hide = studio::menu_camera_frame(pad, cam_obj);
+    // The settings overlay first: what it uses, nothing after it sees.
+    photo_ui_watch(fresh, capture::grab_shooting());
+    const uint32_t overlay_hide = studio::overlay_camera_frame(pad, fresh);
+    const uint32_t menu_hide = overlay_hide | studio::menu_camera_frame(pad, cam_obj);
     // Photo mode's menu must not see the buttons the Studio camera is using.
     {
         // Hidden from the game while the Studio camera drives: its sticks, triggers and
@@ -1033,12 +1037,12 @@ void camera_notice(const char* words) noexcept
 
 void camera_set_motion_blur(int pct) noexcept
 {
-    g_mb_pct.store(pct < 0 ? -1 : (pct > 100 ? 100 : pct), std::memory_order_relaxed);
+    core::setting_set(core::Setting::MotionBlur, pct);
 }
 
 int camera_motion_blur() noexcept
 {
-    return g_mb_pct.load(std::memory_order_relaxed);
+    return core::setting(core::Setting::MotionBlur);
 }
 
 
@@ -1066,34 +1070,10 @@ struct SourceSave {
 };
 #pragma warning(pop)
 SourceSave g_src_save;
-int g_drive_source = -1; // -1 = not read yet
-
-bool drive_source_enabled() noexcept
-{
-    if (g_drive_source < 0) {
-        g_drive_source = 1;
-        HMODULE self = nullptr;
-        wchar_t path[MAX_PATH] = {};
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&drive_source_enabled), &self) &&
-            GetModuleFileNameW(self, path, MAX_PATH)) {
-            std::wstring ini = path;
-            const size_t dot = ini.find_last_of(L'.');
-            ini = (dot == std::wstring::npos ? ini : ini.substr(0, dot)) + L".ini";
-            g_drive_source = GetPrivateProfileIntW(L"studio", L"drive_source", 1, ini.c_str()) != 0;
-        }
-        PSP_INFO("camera: drive the update's inputs while the Studio/shot camera is the view: %s",
-                 g_drive_source ? "on" : "off ([studio] drive_source=0)");
-    }
-    return g_drive_source == 1;
-}
-
 void camera_pre_update(uintptr_t cam_obj) noexcept
 {
-    if (!drive_source_enabled())
-        return;
-    const bool drive = g_applied_now; // our pose was the view on the last camera frame
+    // Our pose was the view on the last camera frame. Switched off, the saved inputs go back.
+    const bool drive = g_applied_now && core::setting_on(core::Setting::DriveSource);
     if (!drive) {
         if (g_src_save.have) {
             core::guarded_store(cam_obj + src::kPacked, &g_src_save.packed, sizeof(Lane4));

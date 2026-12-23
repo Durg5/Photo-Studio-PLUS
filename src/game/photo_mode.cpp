@@ -14,6 +14,7 @@
 #include "game/pools.hpp"
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
+#include "game/tele_stream.hpp"
 
 #include <windows.h>
 
@@ -112,6 +113,7 @@ float cam_update_detour(void* self)
         // rather than on the next one.
         text_label_camera_frame();
         ped_probe_camera_frame();
+        tele_stream_camera_frame(obj, fresh);
     }
     return result;
 }

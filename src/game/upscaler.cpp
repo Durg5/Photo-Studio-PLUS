@@ -6,6 +6,7 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/restore.hpp"
 #include "game/sites.hpp"
 
 #include <windows.h>
@@ -25,6 +26,8 @@ std::atomic<bool> g_live{false};
 std::atomic<bool> g_force{false};
 std::atomic<uint32_t> g_dispatches{0};
 std::atomic<uint32_t> g_forced{0};
+// One-shot history reset request (set from the capture thread after a size change).
+std::atomic<bool> g_kick{false};
 
 constexpr uint64_t kUpscaleType = 0x0001'0001;
 constexpr uintptr_t kResetOffset = 408;
@@ -49,7 +52,8 @@ int32_t dispatch_detour(void* context, void* desc)
                                  sz[2], sz[3], 100.0 * sz[0] / sz[2]);
                 }
             }
-            if (g_force.load(std::memory_order_acquire)) {
+            if (g_force.load(std::memory_order_acquire) ||
+                g_kick.exchange(false, std::memory_order_acq_rel)) {
                 const uint8_t one = 1;
                 if (core::guarded_store(at + kResetOffset, &one, 1))
                     g_forced.fetch_add(1, std::memory_order_relaxed);
@@ -119,6 +123,32 @@ void upscaler_force_reset(bool on) noexcept
         g_dispatches.store(0, std::memory_order_relaxed);
     }
     g_force.store(on, std::memory_order_release);
+}
+
+// --- Series S native render scale (pass 11) --------------------------------------------
+// RenderFsrUpscaleState_ComputeRenderSize 0x028EF680 returns f32 0x0615D95C (2/3) when its
+// object +0x90 Series-S flag is set, else f32 0x05FC6ED8 (1.0): stock photo mode on a
+// Series S renders at 2/3 and upscales (the 1712x960 capture). Patching the Series-S
+// constant to 1.0 makes the game compute a native render size through its own path; on
+// other profiles the constant is not consulted, so the patch is inert there. Expected
+// bytes are the f32 2/3 bit pattern; a mismatch (another mod, a new build) refuses.
+void upscaler_kick_reset() noexcept { g_kick.store(true, std::memory_order_release); }
+
+bool upscaler_pin_native(bool on) noexcept
+{
+    // f32 0.6666667 and f32 1.0, little endian (verified in the pinned exe).
+    constexpr uint8_t kTwoThirds[4] = {0xAB, 0xAA, 0x2A, 0x3F};
+    constexpr uint8_t kOne[4] = {0x00, 0x00, 0x80, 0x3F};
+    const uintptr_t at = core::image().at(sites::kFsrScaleSeriesS);
+    if (on) {
+        const bool ok = core::patch_bytes("fsr native scale", at, kTwoThirds, kOne);
+        if (ok) {
+            upscaler_kick_reset(); // restart upscaler history at the new size
+            PSP_INFO("upscaler: Series-S render scale pinned to native for the capture");
+        }
+        return ok;
+    }
+    return core::ledger_restore("fsr native scale");
 }
 
 bool upscaler_live() noexcept { return g_live.load(std::memory_order_acquire); }

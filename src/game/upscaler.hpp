@@ -16,6 +16,12 @@ void upscaler_uninstall() noexcept;
 
 // While on, every upscale evaluate is marked as a camera cut. Safe from any thread.
 void upscaler_force_reset(bool on) noexcept;
+// Pins the Series-S FSR render-scale constant to 1.0 (native) while on: the game then
+// computes a native render size itself. The patch is ledger-undone when called with off.
+// Returns false (and changes nothing) when the constant's bytes are not as expected.
+bool upscaler_pin_native(bool on) noexcept;
+// Asks for one history reset on the next upscale dispatch (after a render-size change).
+void upscaler_kick_reset() noexcept;
 
 // True when the hook is live (a photo can rely on history-free frames).
 bool upscaler_live() noexcept;

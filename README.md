@@ -10,7 +10,7 @@ game's own photo mode, inside the game's own menu.
 >   tested that may crash or freeze your game. **Save your game before taking photos** when
 >   you can (you can't save during missions, so be careful there).
 > - **Made for a controller.** It was developed almost entirely with an Xbox-style
->   controller and may not be very keyboard friendly. PlayStation controllers are untested.
+>   controller. PlayStation controllers and keyboard/mouse work too, but are less tested.
 > - **No Photo Studio during cutscenes.**
 > - **Forks over issues, please.** I have no idea what I'm doing on GitHub, and I relied
 >   heavily on Claude and other AI agents to build this. If you know what you're doing, the
@@ -31,6 +31,8 @@ game's own photo mode, inside the game's own menu.
 - **Studio camera and shot camera.** A free camera with photo-mode style controls, plus a
   camera you can lock in place and take the photo from. Photo mode's Aperture, Focus
   Distance and Depth of Field work on the Studio camera too.
+- **Wider lens sliders.** Focus Distance reaches 1000 m instead of 20 m, with fine steps up
+  close, and Aperture opens to f/1.0, so a long lens can blur the background far away.
 - **Autofocus.** Click the left stick (L3) and the focus jumps to your character. It
   replaces photo mode's own Reset Camera, whose prompt now reads "Autofocus".
 - **PNG, JPG and DNG (RAW) output.** Each PNG and JPG records its settings and outcome
@@ -69,11 +71,16 @@ Use photo mode's own capture button. With a long exposure the game runs for the 
 time (the view moves, then pauses again) and the photo is saved when it's done. Don't
 touch anything until photo mode is back.
 
-### Controller controls
+### Controls
 
-On an Xbox-style controller. **L3** and **R3** mean pressing the left or right stick down
-until it clicks. "Hold R3 + ..." means keep the right stick pressed in while you press the
-other button. While R3 is held, the d-pad and bumpers don't move photo mode's menu.
+The Studio reads the game's own input, so any controller that works in the game should work
+here, and so do the keyboard and mouse with the keys you have bound in your runner. The
+tables use Xbox names; [the list below](#playstation-and-keyboard-names) gives the
+PlayStation and keyboard ones. PlayStation controllers and keyboard/mouse are new; players
+report that they work. If something doesn't react, please send your `vise.log`.
+
+**L3** and **R3** mean pressing the left or right stick down until it clicks. "Hold R3 + ..."
+means keep the right stick pressed in while you press the other button. While R3 is held, the d-pad and bumpers don't move photo mode's menu.
 
 **Any camera**
 
@@ -84,6 +91,7 @@ other button. While R3 is held, the d-pad and bumpers don't move photo mode's me
 | L3 + R3 (click both sticks, hold) | Lock the shot camera where you're looking; hold again to unlock |
 | Hold R3 + RB / LB | Change the output format (PNG, JPG, RAW + PNG) |
 | Photo mode's capture button | Take the photo |
+| Hold R3 + View, or Page Down on the keyboard | Open or close the settings menu |
 
 **Studio camera only**
 
@@ -98,22 +106,63 @@ other button. While R3 is held, the d-pad and bumpers don't move photo mode's me
 
 Everything above can also be set from the rows in the Overlays tab, except camera speed.
 
+#### Settings menu
+
+Every setting in one panel over photo mode, changed while you look at the scene. Open it with
+**Page Down**, or hold **R3** and press **View**. D-pad up/down picks a setting, left/right
+changes it, LB / RB turns the page, X puts the default back, B closes it. While it is open it
+holds the controller, keyboard and mouse: neither the camera nor photo mode's own menu moves.
+Close it to take the photo. The key can be changed: `key` under `[overlay]` in the settings
+file, or Menu Key on the menu's last page.
+
+#### PlayStation and keyboard names
+
+The keys are the usual defaults of a runner that maps the keyboard to controller buttons.
+If you changed yours, use the key you bound to that button.
+
+| In the tables | PlayStation | Keyboard and mouse |
+|---|---|---|
+| L3 | L3 | Ctrl |
+| R3 | R3 | C or middle mouse button |
+| L3 + R3 | L3 + R3 | Caps Lock (both at once), or Ctrl + C |
+| LB / RB | L1 / R1 | Tab / Q |
+| A / B / X | Cross / Circle / Square | Enter / Backspace / Space |
+| View | Create / Share | V |
+| LT / RT | L2 / R2 | Right / left mouse button |
+| D-pad | D-pad | Arrow keys |
+| Left stick | Left stick | W A S D |
+| Right stick | Right stick | I J K L, or hold Alt and move the mouse |
+
+For example, a longer exposure is "hold R3 + d-pad right": hold C and press the right arrow.
+
 ### Known issues
 
-- After an autofocus, photo mode's Focus Distance row may still show its old distance, and
-  changing another camera setting (Aperture, for example) can put the focus back to the
-  row's value. Press L3 again, or set Focus Distance on the row.
+- After an autofocus, photo mode's Focus Distance row still shows its old distance until you
+  press left or right on it. The focus itself is right, and the row then carries on from it.
+- Hair that moves with the vehicle in a long exposure (`vehicle_hair`) has not been tested in
+  the game yet. If it looks wrong, turn off Moving Hair in a Vehicle in the settings menu.
 
 ### Extra settings
 
-`plugins\PhotoStudioPlus.ini` holds the settings. A few have no menu row:
+All settings are in the settings menu and in `plugins\PhotoStudioPlus.ini`. The file can be
+edited while the game runs: save it, and the change is picked up within a second. Most changes
+count from the next photo. `focus_max_m` and `aperture_min_x10` count from the next time photo
+mode opens, and `world_pool_percent` needs a game restart.
+
+These have no row in photo mode's own menu:
 
 | Setting | Under | Default | Does |
 |---|---|---|---|
 | `exposure_fps` | `[photo]` | `240` | Frames per second of game time in a long exposure (30 to 480): higher gives smoother light trails but takes longer |
 | `exposure_fps_vehicle` | `[photo]` | `120` | The same while in a vehicle (the lower of the two is used) |
+| `focus_max_m` | `[studio]` | `1000` | Farthest distance on the Focus Distance slider, in metres (21 to 5000); `0` = photo mode's own slider, up to 20 m |
+| `aperture_min_x10` | `[studio]` | `10` | Lowest f-number on the Aperture slider, times ten (5 to 100, so `10` is f/1.0); `0` = photo mode's own |
 | `sr_sharpen` | `[photo]` | `60` | Sharpening of super resolution stills, in percent (0 = off); long exposures are not sharpened |
 | `sr_fresh_frames` | `[photo]` | `0` | `1` renders every super resolution frame without the upscaler's history (faster, softer) |
+| `tele_zoom_limit` | `[streaming]` | `6` | How much a long lens may raise the detail the game loads (1 to 30). Lenses up to about 150 mm are unaffected; higher keeps very long lenses sharper but uses more video memory, and it drops by itself when video memory is nearly full or the game runs out of its own texture memory. `0` = no limit |
+| `exposure_preroll_ms` | `[photo]` | `400` | How long the world runs before a long exposure starts, so hair and cloth settle, in milliseconds (0 to 2000) |
+| `world_pool_percent` | `[pools]` | `0` | Room the game sets aside for the world at startup, in percent of its own (100 to 500); `0` = automatic. Needs a game restart |
+| `key` | `[overlay]` | `PageDown` | Keyboard key of the settings menu, for example `F4`; `Off` = none |
 | `debug` | `[debug]` | `0` | `1` writes detailed diagnostics to `vise.log` (for bug hunting) |
 
 ### Where photos go
@@ -137,24 +186,31 @@ Photo Studio PLUS is a VISE plugin, so VISE must be installed in your runner fir
    that VISE is there, copies the plugin into `plugins`, and keeps the version it replaces as
    `PhotoStudioPlus.asi.bak`.
 
-   Or by hand: copy `PhotoStudioPlus.asi` into the `plugins` folder beside the runner's
-   `.exe`.
+   Or by hand: download just `PhotoStudioPlus.asi` from the same release and put it in the
+   `plugins` folder beside the runner's `.exe`, replacing the old one.
 3. **Start the game** and open photo mode. The Photo Studio rows are at the bottom of the
    Overlays tab.
 
-To remove it: `Install-PhotoStudioPlus.cmd /uninstall "<runner folder>"`. Your photos and VISE
-stay.
+To remove it: `Install-PhotoStudioPlus.cmd /uninstall "<runner folder>"`. Your photos,
+your settings and VISE stay.
 
 ## Updates
 
 There are no automatic updates. **Star or watch this repository** (Watch > Custom >
 Releases) to hear about new versions, then download the new zip and run the installer
-again. It keeps the version it replaces as `PhotoStudioPlus.asi.bak`.
+again, or replace `PhotoStudioPlus.asi` by hand. The installer keeps the version it replaces as
+`PhotoStudioPlus.asi.bak`.
+
+Your settings survive an update: no download contains a settings file.
+The first time a new version runs, it adds its new settings to your `PhotoStudioPlus.ini`,
+switched off, and sets `version` under `[plugin]`. Your own values and notes stay as they
+are, and the file from before is kept as `PhotoStudioPlus.ini.bak`.
 
 ## Building
 
-Requirements: Windows x64, Visual Studio 2022 (MSVC) or clang-cl, CMake 3.24+, and a VISE
-source tree for the SDK.
+Requirements: Windows x64, Visual Studio 2026 with the C++ tools (MSVC, or clang-cl if LLVM
+is installed too), and a VISE source tree for the SDK. The CMake that comes with Visual Studio
+is enough.
 
 ```powershell
 # once: install the VISE SDK package into .deps/
@@ -170,10 +226,12 @@ build.
 
 ### Making a release
 
-1. Raise `VERSION` in `CMakeLists.txt` and build.
-2. Run `scripts/package.ps1`. It writes `dist/PhotoStudioPlus-v<version>.zip` (the plugin,
-   the installer, README and LICENSE).
-3. Create a GitHub release tagged `v<version>` and attach the zip.
+1. Raise `VERSION` in `CMakeLists.txt`.
+2. Run `scripts/package.ps1`. It builds, tests the installer (fresh install, update over
+   existing settings, uninstall) and writes two files to `dist/v<version>/`:
+   `PhotoStudioPlus.asi` on its own, and `PhotoStudioPlus-v<version>.zip` (the plugin, the
+   installer, README and LICENSE).
+3. Create a GitHub release tagged `v<version>` and attach both files.
 
 ## License
 

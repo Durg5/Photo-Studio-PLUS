@@ -33,6 +33,14 @@ std::atomic<uintptr_t> g_obj{0};
 std::atomic<uint32_t> g_pos_off{0};
 std::atomic<uint32_t> g_fwd_off{0}; // 0: position only; right = fwd - 0x10, up = fwd + 0x10
 std::atomic<bool> g_in_vehicle{false}; // the last resolved target was the player's vehicle
+// The player's person object and, in a vehicle, the vehicle's control-property object (10c
+// §4.1: 0x4EC2D10(vehicle id at +0x9C) holds throttle/brake/steering/handbrake/yaw).
+std::atomic<uintptr_t> g_player_ped{0};
+std::atomic<uintptr_t> g_vehicle_ctrl{0};
+constexpr uint32_t kCtrlObjectRva = 0x04EC'2D10;
+constexpr std::array<uint8_t, 16> kCtrlObjectBytes = {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D,
+                                                      0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1};
+using CtrlObjectFn = void*(uint32_t entity_id);
 
 bool read_packed(uintptr_t at, double out[3]) noexcept
 {
@@ -131,14 +139,32 @@ void follow_tick(const vise::Host& host) noexcept
     vise::NativeHandle target = player.current_vehicle().handle();
     const bool in_vehicle = target.valid();
     g_in_vehicle.store(in_vehicle, std::memory_order_release);
+    auto* fn = reinterpret_cast<HandleToObjectFn*>(core::image().at(kHandleToObjectRva));
+    {
+        const vise::NativeHandle ped_handle = player.ped_handle();
+        g_player_ped.store(ped_handle.valid() ? reinterpret_cast<uintptr_t>(fn(&ped_handle)) : 0,
+                           std::memory_order_release);
+    }
     if (!in_vehicle)
         target = player.ped_handle();
     if (!target.valid()) {
         g_obj.store(0, std::memory_order_release);
+        g_vehicle_ctrl.store(0, std::memory_order_release);
         return;
     }
-    auto* fn = reinterpret_cast<HandleToObjectFn*>(core::image().at(kHandleToObjectRva));
     const auto obj = reinterpret_cast<uintptr_t>(fn(&target));
+    {
+        static const bool ctrl_ok = core::image_matches(kCtrlObjectRva, kCtrlObjectBytes);
+        uintptr_t ctrl = 0;
+        uint32_t id = 0;
+        if (in_vehicle && obj && ctrl_ok && core::guarded_copy(&id, obj + 0x9C, sizeof id) && id)
+            ctrl = reinterpret_cast<uintptr_t>(
+                reinterpret_cast<CtrlObjectFn*>(core::image().at(kCtrlObjectRva))(id));
+        if (ctrl != g_vehicle_ctrl.load(std::memory_order_relaxed))
+            PSP_INFO("follow: vehicle control object 0x%llX (id %08X)",
+                     static_cast<unsigned long long>(ctrl), id);
+        g_vehicle_ctrl.store(ctrl, std::memory_order_release);
+    }
     if (!obj) {
         g_obj.store(0, std::memory_order_release);
         return;
@@ -173,6 +199,14 @@ bool follow_read(FollowPose& out) noexcept
                    read_vec(obj + fwd_off, out.fwd) && read_vec(obj + fwd_off + 0x10, out.up) &&
                    unit(out.right) && unit(out.fwd) && unit(out.up);
     return true;
+}
+
+uintptr_t follow_player_ped() noexcept { return g_player_ped.load(std::memory_order_acquire); }
+
+uintptr_t follow_vehicle_ctrl() noexcept
+{
+    return g_in_vehicle.load(std::memory_order_acquire) ? g_vehicle_ctrl.load(std::memory_order_acquire)
+                                                         : 0;
 }
 
 bool follow_in_vehicle() noexcept

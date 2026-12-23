@@ -26,6 +26,9 @@ Makefile
 .idea/
 *.user
 
+# Local copies of game data (read-only reference; never committed)
+local-data/
+
 # Locally installed SDK packages & per-user CMake presets
 .deps/
 CMakeUserPresets.json

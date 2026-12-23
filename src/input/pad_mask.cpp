@@ -18,6 +18,8 @@ namespace input {
 namespace {
 
 // Physical inputs, as bits: the XInput buttons, then the analog ones.
+// Both stick clicks at once: a keyboard binding can press the two with one key.
+constexpr uint32_t kBothSticks = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
 constexpr uint32_t kLT = kInLT, kRT = kInRT, kLStick = kInLStick, kRStick = kInRStick;
 
 using ToBindingFn = uint64_t (*)(void* map, uint8_t* out, uint32_t control);
@@ -80,7 +82,7 @@ uint64_t detour(void* map, uint8_t* out, uint32_t control)
     const uint32_t hide = g_hide.load(std::memory_order_relaxed);
     if (!t_bypass && hide &&
         GetTickCount64() - g_last_frame.load(std::memory_order_relaxed) < 300 &&
-        (g_binding_inputs[binding].load(std::memory_order_relaxed) & hide)) {
+        ((hide & kHideAll) || (g_binding_inputs[binding].load(std::memory_order_relaxed) & hide))) {
         out[0] = out[1] = out[2] = 0;
         g_masked_calls.fetch_add(1, std::memory_order_relaxed);
     }
@@ -104,6 +106,7 @@ const char* input_name(uint32_t bit) noexcept
     case XINPUT_GAMEPAD_B: return "B";
     case XINPUT_GAMEPAD_X: return "X";
     case XINPUT_GAMEPAD_Y: return "Y";
+    case kBothSticks: return "L3+R3";
     case kLT: return "LT";
     case kRT: return "RT";
     case kLStick: return "left stick";
@@ -123,8 +126,9 @@ float read_control(uint32_t control) noexcept
     return v;
 }
 
-// Matches a fresh input to the controls that read non-zero now.
-void learn(uint32_t bit) noexcept
+// Matches a fresh input to the controls that read non-zero now. False when none does yet;
+// `last_try` logs that.
+bool learn(uint32_t bit, bool last_try) noexcept
 {
     t_bypass = true;
     int matched = 0;
@@ -140,17 +144,18 @@ void learn(uint32_t bit) noexcept
             continue;
         ++matched;
         const uint32_t before = g_binding_inputs[binding].fetch_or(bit, std::memory_order_relaxed);
-        if (!(before & bit))
+        if ((before & bit) != bit)
             PSP_DEBUG("pad: %s -> control 0x%08X binding %u kind %u (%.2f)", input_name(bit), id,
                      binding, g_seen[i].kind.load(std::memory_order_relaxed), v);
     }
     t_bypass = false;
     static uint32_t reported = 0;
-    if (matched == 0 && !(reported & bit)) {
+    if (matched == 0 && last_try && !(reported & bit)) {
         reported |= bit;
         PSP_DEBUG("pad: %s pressed, no control read it (%u controls known)", input_name(bit),
                  g_seen_count.load(std::memory_order_relaxed));
     }
+    return matched != 0;
 }
 
 uint32_t analog_bits(const Pad& p) noexcept
@@ -164,6 +169,11 @@ uint32_t analog_bits(const Pad& p) noexcept
 }
 
 uint32_t g_prev_analog = 0;
+// The press being matched. The game's control layer runs after its controller update, so a
+// press can be seen here a frame before any control reads it: try a few frames.
+constexpr int kLearnTries = 4;
+uint32_t g_learning = 0;
+int g_learn_tries = 0;
 bool g_prev_mask = false;
 ULONGLONG g_next_report = 0;
 
@@ -206,8 +216,18 @@ void pad_mask_frame(const Pad& pad, uint32_t hide) noexcept
     // every control from this thread while the screen and world are being handed back
     // is the last thing that should happen then.
     constexpr uint32_t kLearnable = kHideCamera | kHideDpad | kHideBumpers;
-    if (fresh && (active & (active - 1)) == 0 && (fresh & kLearnable))
-        learn(fresh);
+    const bool lone = active != 0 && ((active & (active - 1)) == 0 || active == kBothSticks);
+    if (fresh && lone && (active & kLearnable)) {
+        g_learning = active;
+        g_learn_tries = kLearnTries;
+    } else if (active != g_learning) {
+        g_learning = 0;
+    }
+    if (g_learning != 0) {
+        --g_learn_tries;
+        if (learn(g_learning, g_learn_tries == 0) || g_learn_tries == 0)
+            g_learning = 0;
+    }
 
     const ULONGLONG now = GetTickCount64();
     if (mask && now >= g_next_report) {

@@ -25,6 +25,7 @@ inline constexpr uint32_t kHideCamera = 0x0040u /*L3*/ | 0x0080u /*R3*/ | kInLT 
                                         kInLStick | kInRStick;
 inline constexpr uint32_t kHideDpad = 0x000Fu;
 inline constexpr uint32_t kHideBumpers = 0x0300u;
+inline constexpr uint32_t kHideAll = 1u << 31; // every control, whatever it is bound to
 
 // Camera thread, once per frame, with the frame's controller snapshot.
 // `hide` = the inputs to hide from the game this frame (0 = none).

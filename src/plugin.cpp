@@ -13,9 +13,11 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/restore.hpp"
+#include "core/settings.hpp"
 #include "game/camera.hpp"
 #include "game/photo_mode.hpp"
 #include "game/fade.hpp"
+#include "game/lens_range.hpp"
 #include "game/ped_probe.hpp"
 #include "game/pools.hpp"
 #include "game/follow.hpp"
@@ -23,9 +25,12 @@
 #include "game/upscaler.hpp"
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
+#include "game/tele_stream.hpp"
 #include "game/text_label.hpp"
+#include "input/game_pad.hpp"
 #include "input/pad_mask.hpp"
 #include "studio/menu.hpp"
+#include "studio/overlay.hpp"
 
 #include <atomic>
 
@@ -75,6 +80,11 @@ bool bind_game(const vise::Host& api) noexcept
         if (!game::fade_install())
             PSP_WARN("close-up fade hook not placed; people still fade near the camera");
         game::pools_install();
+        if (!game::tele_stream_install())
+            PSP_WARN("streaming hook not placed; long lenses can fill the video memory");
+        if (!input::game_pad_install())
+            PSP_WARN("game input not readable; only Xbox-type controllers reach the Studio");
+        game::lens_range_install();
         if (!input::pad_mask_install())
             PSP_WARN("pad hook not placed; photo mode's menu also sees the Studio camera's buttons");
         if (!game::timeflow_install())
@@ -110,6 +120,7 @@ void VISE_CALL studio_fiber(void*)
             game::ped_probe_tick(g_host);
             game::follow_tick(g_host);
             game::text_label_tick();
+            game::lens_range_tick();
             studio::menu_tick();
         }
         if (g_host.script_wait(0) != VISE_OK)
@@ -145,6 +156,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_ERR_NOT_SUPPORTED;
     }
 
+    core::settings_start(studio::kVersion);
+    studio::overlay_start(g_host);
+
     // Hooks are cheapest to place now; if the image is not matched yet the fiber retries.
     g_stop.store(false, std::memory_order_release);
     bind_game(api);
@@ -152,6 +166,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (const auto st = api.register_script(&studio_fiber, nullptr, &g_fiber); st != VISE_OK) {
         PSP_ERROR("register_script failed (%d)", static_cast<int>(st));
         core::hooks_remove_all();
+        studio::overlay_stop();
+        core::settings_stop();
         core::log_bind(nullptr);
         core::hooks_bind(nullptr);
         g_host = vise::Host(nullptr);
@@ -166,14 +182,17 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         return;
     g_stop.store(true, std::memory_order_release);
     (void)g_host.unregister_script(g_fiber);
+    studio::overlay_stop();
     // Only thread-agnostic undos (byte patches) are safe here; native undos run
     // on the fiber when photo mode closes.
     core::ledger_restore_all();
     game::upscaler_uninstall();
     game::timeflow_uninstall();
+    game::tele_stream_uninstall();
     game::camera_noclip(false);
     // VISE removes a plugin's hooks itself before calling shutdown.
     capture::grab_stop();
+    core::settings_stop();
     PSP_INFO("%s shut down", studio::kName);
     core::log_bind(nullptr);
     core::hooks_bind(nullptr);

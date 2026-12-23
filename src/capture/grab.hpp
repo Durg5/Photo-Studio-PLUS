@@ -65,6 +65,9 @@ bool grab_follow() noexcept;
 // True while a photo is being taken (from the first frame read to the file written).
 bool grab_shooting() noexcept;
 
+// The game's window (an HWND), or null.
+void* grab_window() noexcept;
+
 // Stops the background thread (waits for a save in progress). Call at unload.
 void grab_stop() noexcept;
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(PhotoStudioPlus
-    VERSION 0.2.0
+    VERSION 0.4.6
     DESCRIPTION "Photo Studio PLUS - VISE plugin"
     LANGUAGES CXX)
 
@@ -32,22 +32,29 @@ add_library(photo_studio_plus MODULE
     src/capture/shutter.cpp
     src/core/hooks.cpp
     src/core/image.cpp
+    src/core/ini.cpp
     src/core/log.cpp
     src/core/memory.cpp
     src/core/restore.cpp
+    src/core/settings.cpp
     src/game/camera.cpp
     src/game/photo_mode.cpp
     src/game/fade.cpp
+    src/game/lens_range.cpp
     src/game/ped_probe.cpp
     src/game/pools.cpp
+    src/input/game_pad.cpp
+    src/input/mouse_hold.cpp
     src/input/pad.cpp
     src/input/pad_mask.cpp
     src/game/resolve.cpp
+    src/game/tele_stream.cpp
     src/game/timeflow.cpp
     src/game/upscaler.cpp
     src/game/follow.cpp
     src/game/text_label.cpp
     src/studio/menu.cpp
+    src/studio/overlay.cpp
 )
 
 target_include_directories(photo_studio_plus PRIVATE
@@ -74,6 +81,17 @@ if(MSVC)
     target_compile_options(photo_studio_plus PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Zi>)
     target_link_options(photo_studio_plus PRIVATE
         $<$<CONFIG:Release,RelWithDebInfo>:/DEBUG /INCREMENTAL:NO /OPT:REF /OPT:ICF>)
+    # The plugin must not carry the folder it was built in: file names are stored relative to
+    # the repository, and the PDB by name only.
+    file(TO_NATIVE_PATH "${PROJECT_SOURCE_DIR}" PSP_NATIVE_SOURCE_DIR)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(photo_studio_plus PRIVATE
+            "/clang:-fmacro-prefix-map=${PSP_NATIVE_SOURCE_DIR}=."
+            "/clang:-fmacro-prefix-map=${PROJECT_SOURCE_DIR}=.")
+    else()
+        target_compile_options(photo_studio_plus PRIVATE "/d1trimfile:${PSP_NATIVE_SOURCE_DIR}")
+    endif()
+    target_link_options(photo_studio_plus PRIVATE "/PDBALTPATH:PhotoStudioPlus.pdb")
 endif()
 
 set_target_properties(photo_studio_plus PROPERTIES

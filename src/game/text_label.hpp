@@ -38,6 +38,15 @@ void text_label_report() noexcept;
 // The text widget that shows the camera label, or 0 before it has been seen. Any thread.
 uintptr_t text_label_widget() noexcept;
 
+// Whether photo mode's screen (menu, legend, reticle, corner label) is up, from the game's
+// own visibility flags on the label and everything that holds it. Unknown until it has read
+// "shown" once since photo mode opened, so a flag that means something else is never trusted.
+enum class PhotoUi : uint8_t { Unknown, Hidden, Shown };
+PhotoUi photo_ui_state() noexcept; // any thread
+
+// Camera thread, once per frame.
+void photo_ui_watch(bool fresh, bool shooting) noexcept;
+
 // Camera thread: makes a text widget resolve its string again from the key in its +0x198
 // field and redraw it. False when the widget is not a text widget of this build, or the
 // call faulted. Used for every label whose words change while photo mode is open.

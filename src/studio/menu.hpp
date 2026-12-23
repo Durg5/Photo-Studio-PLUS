@@ -41,16 +41,4 @@ bool menu_is_our_key(uint32_t key) noexcept;
 // asked for, `result` the store's own result. Returns the result to pass on.
 int32_t menu_key_store(void* dst, uint32_t before, uint32_t wanted, int32_t result) noexcept;
 
-// The Focus Distance slider's steps (0..kFocusSteps over the game's focus range).
-inline constexpr uint32_t kFocusSteps = 1000;
-
-// Puts the Focus Distance slider on `step` the way a player would: sends the photo-mode script
-// the row's step-change event, so the script moves the slider, its readout and the camera.
-// Sent at once on the menu's own thread; otherwise queued for the next send on it (the L3
-// press's own, which is not passed on). True when sent now.
-bool menu_set_focus_step(uint32_t step) noexcept;
-
-// Camera thread, first frame of a photo-mode session: forgets the last session's menu objects.
-void menu_session_start() noexcept;
-
 } // namespace studio

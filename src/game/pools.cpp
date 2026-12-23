@@ -4,6 +4,7 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/settings.hpp"
 #include "game/photo_mode.hpp"
 #include "game/timeflow.hpp"
 
@@ -43,17 +44,7 @@ CtorFn* g_ctor_orig = nullptr;
 // 0 = auto (default), otherwise 100..500 = that share of the game's own pool size.
 UINT ini_pool_percent() noexcept
 {
-    HMODULE self = nullptr;
-    wchar_t path[MAX_PATH] = {};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&ini_pool_percent), &self) ||
-        !GetModuleFileNameW(self, path, MAX_PATH))
-        return 0;
-    std::wstring p = path;
-    const size_t dot = p.find_last_of(L'.');
-    p = (dot == std::wstring::npos ? p : p.substr(0, dot)) + L".ini";
-    return GetPrivateProfileIntW(L"pools", L"world_pool_percent", 0, p.c_str());
+    return static_cast<UINT>(core::setting(core::Setting::WorldPool));
 }
 
 // The runner passes the console profile on the command line (`--console series-s`).

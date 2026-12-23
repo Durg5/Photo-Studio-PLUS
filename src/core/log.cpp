@@ -1,5 +1,7 @@
 #include "core/log.hpp"
 
+#include "core/settings.hpp"
+
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -36,26 +38,7 @@ void log(vise_log_level_t level, const char* fmt, ...) noexcept
 
 bool log_debug() noexcept
 {
-    // Read once per load: 0 unknown, 1 off, 2 on.
-    static std::atomic<int> s_state{0};
-    int st = s_state.load(std::memory_order_relaxed);
-    if (st == 0) {
-        HMODULE self = nullptr;
-        wchar_t path[MAX_PATH] = {};
-        st = 1;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&log_debug), &self) &&
-            GetModuleFileNameW(self, path, MAX_PATH)) {
-            std::wstring ini = path;
-            const size_t dot = ini.find_last_of(L'.');
-            ini = (dot == std::wstring::npos ? ini : ini.substr(0, dot)) + L".ini";
-            if (GetPrivateProfileIntW(L"debug", L"debug", 0, ini.c_str()) != 0)
-                st = 2;
-        }
-        s_state.store(st, std::memory_order_relaxed);
-    }
-    return st == 2;
+    return setting_on(Setting::DebugLog);
 }
 
 } // namespace core

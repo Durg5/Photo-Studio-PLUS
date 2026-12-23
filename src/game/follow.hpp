@@ -29,4 +29,9 @@ bool follow_read(FollowPose& out) noexcept;
 // because the player cannot change vehicle while photo mode is open.
 bool follow_in_vehicle() noexcept;
 
+// Any thread, refreshed outside photo mode: the player's person object, and the control-
+// property object of the vehicle they drive (0 on foot or when unknown).
+uintptr_t follow_player_ped() noexcept;
+uintptr_t follow_vehicle_ctrl() noexcept;
+
 } // namespace game

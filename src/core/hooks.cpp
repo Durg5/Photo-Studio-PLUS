@@ -15,7 +15,7 @@ struct Entry {
 
 const vise::Host* g_host = nullptr;
 std::mutex g_mutex;
-std::array<Entry, 32> g_hooks{};
+std::array<Entry, 64> g_hooks{};
 size_t g_count = 0;
 
 } // namespace
@@ -26,8 +26,12 @@ bool hook_install(const char* name, uint32_t rva, void* detour, void** original,
                   std::span<const uint8_t> expected) noexcept
 {
     std::lock_guard lock(g_mutex);
-    if (!g_host || !*g_host || g_count == g_hooks.size())
+    if (!g_host || !*g_host)
         return false;
+    if (g_count == g_hooks.size()) {
+        PSP_WARN("hook '%s' not installed (hook table full)", name);
+        return false;
+    }
 
     vise_hook_desc_v1 desc{};
     desc.size = sizeof desc;

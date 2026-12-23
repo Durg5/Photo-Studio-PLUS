@@ -14,9 +14,11 @@ struct Pad {
     uint16_t pressed = 0;   // buttons that went down since the previous poll
 };
 
-// Reads the first connected controller through the system's XInput.
-// The host process's own XInput is used (not the game's input path), so it works
-// while game scripts are frozen. Safe to call from any one thread at a time.
+// Reads the controller the game is being played with, after the game's own input update
+// (game_pad.hpp), so whatever works in the game works here: Xbox and PlayStation
+// controllers, keyboard and mouse, and the player's bindings. When that cannot be read it
+// falls back to the system's XInput. Works while game scripts are frozen. One caller, once
+// per camera frame: `pressed` covers the time since the previous call.
 Pad pad_poll() noexcept;
 
 } // namespace input

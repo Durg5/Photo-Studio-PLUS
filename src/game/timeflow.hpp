@@ -12,6 +12,18 @@ bool timeflow_install() noexcept;
 // the hold bytes are cleared for the call and put back right after it, so photo
 // mode's own state is never changed. Safe from any thread.
 void timeflow_release(bool on) noexcept;
+// Completes a live grade/look fade at once (the game's own bank copy), so a long exposure
+// integrates one look instead of a drifting one. No-op when no fade is running.
+void timeflow_look_commit() noexcept;
+// Skips every secondary-motion step while the world is released (all hair/cloth, not just
+// player-owned): `freeze_all_hair` under [photo], default 1.
+void timeflow_set_freeze_all(int on) noexcept;
+// In a vehicle: step hair/cloth at exactly the world step instead of freezing it (frozen
+// strands stay behind in the world while the car moves on). Safe from any thread.
+void timeflow_set_vehicle_hair(int on) noexcept;
+// Holds the player's animation rate at 0.0 for the shot (TASK_SET_ANIM_RATE), so the body
+// cannot drift from the frozen strands: `freeze_player_pose` under [photo], default 1.
+void timeflow_set_pose_freeze(int on) noexcept;
 
 // Milliseconds since the time module last ran (0 before it ran), and a one-shot log of the
 // thread that runs it (its instruction pointer and the game/plugin return addresses on its
@@ -40,6 +52,13 @@ void timeflow_set_slice(float slice_s) noexcept;
 // as the game clock counted it; and how many released passes that took.
 double timeflow_game_seconds() noexcept;
 uint32_t timeflow_passes() noexcept;
+
+// Hair/ped cloth step time during released passes (10a): 1 = set it to the world's step
+// when the engine's context differs, 0 = only log. Safe from any thread.
+void timeflow_set_hair_fix(int mode) noexcept;
+// During long exposures: freeze the player's own hair/clothes sims (hair != 0) and hold the
+// player's car controls at their values from before photo mode opened (controls != 0).
+void timeflow_set_freeze(int hair, int controls) noexcept;
 
 // True while released passes are on (a capture or the pool guard is using them).
 bool timeflow_released() noexcept;

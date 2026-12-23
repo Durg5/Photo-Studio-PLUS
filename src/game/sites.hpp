@@ -53,6 +53,9 @@ inline constexpr uint8_t control_to_binding[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0
                                                  0x28, 0x48, 0x89, 0xD6, 0x45, 0x85, 0xC0, 0x0F};
 inline constexpr uint8_t control_read[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x89,
                                            0xD6, 0xE8, 0x62, 0x00, 0x00, 0x00, 0x48, 0x8D};
+inline constexpr uint8_t pad_update[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                         0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8};
+inline constexpr uint8_t op_cmp_dword_imm[] = {0x83, 0x3D};
 inline constexpr uint8_t op_mov_dil_byte[] = {0x40, 0x8A, 0x3D};
 inline constexpr uint8_t op_mov_al_byte[] = {0x8A, 0x05};
 inline constexpr uint8_t op_vmovss[] = {0xC5, 0xFA, 0x10, 0x35};
@@ -91,8 +94,13 @@ inline constexpr Code kUpscaleDispatch{"upscaler dispatch", 0x05F3'FFB0, bytes::
 // u8 kind}, control id), and GET_CONTROL_NORMAL's body (pad index, control id) -> float.
 inline constexpr Code kControlToBinding{"control to binding", 0x00B1'B050, bytes::control_to_binding};
 inline constexpr Code kControlRead{"control read", 0x00A3'3560, bytes::control_read};
+// One controller slot's per-frame update (a class method, called for each slot in turn): it
+// merges the slot's devices and writes the pad object described by namespace pad below.
+inline constexpr Code kPadUpdate{"controller update", 0x007A'4150, bytes::pad_update};
 
 // Data, through anchors.
+// The controller slot the game is played with (i32, below 0 until one is used).
+inline constexpr Anchor kActivePad{"active controller slot", 0x0053'8BF4, bytes::op_cmp_dword_imm, 2, 7, 0x06DD'5858};
 inline constexpr Anchor kThreadCount{"script thread count", 0x029D'5EB0, bytes::op_movzx_word, 3, 7, 0x09DF'7860};
 inline constexpr Anchor kThreadArray{"script thread array", 0x029D'5EBC, bytes::op_mov_rcx, 3, 7, 0x09DF'7858};
 // The time module's advance gate (read in the module itself):
@@ -120,6 +128,30 @@ inline constexpr uint32_t kCamVtable = 0x063D'96D0;       // photo camera class 
 inline constexpr uint32_t kPhotoStateVtable = 0x063D'97E0; // photo state object vtable (rva)
 inline constexpr uint32_t kPhotoModeScript = 0xE1B6'886F; // joaat of photo mode's script name
 
+// Filter/look record on the photo-state object (class 1463d97e0, the slot above): two
+// 8-float banks plus the fade state. Apply 0x03224290 (mode <= 0: instant copy into
+// kBankA and zero the fade; mode > 0: commit, copy the new values into kBankB, alpha 0,
+// stamp = clock now, duration = mode ticks). FadeUpdate 0x03223E70 computes
+// alpha = (clock - kFadeStamp) / kFadeDuration and copies kBankB into kBankA at alpha >= 1,
+// zeroing the stamp. Commit 0x032237E0 lerps the two banks by alpha into camPhoto+0x6F28.
+// (pass 11)
+namespace filter {
+inline constexpr uint32_t kBankA = 0x390;        // f32[8], committed look
+inline constexpr uint32_t kBankB = 0x3B0;        // f32[8], target look
+inline constexpr uint32_t kFadeAlpha = 0x414;    // f32
+inline constexpr uint32_t kFadeStamp = 0x424;    // u32, ticks of kStampClock
+inline constexpr uint32_t kFadeDuration = 0x428; // u32, same ticks
+} // namespace filter
+// The UI/filter stamp clock (u32 frame counter; unbacked .data, zero-fill): advances every
+// rendered frame even while the world is held, and filter fade stamps/durations are
+// expressed in its ticks (pass 11, 05q S6.1).
+inline constexpr uint32_t kStampClock = 0x0A95'8380;
+// FSR render-scale constants read by RenderFsrUpscaleState_ComputeRenderSize 0x028EF680
+// (its object +0x90 is the Series-S flag): 2/3 on Series S, 1.0 elsewhere. The f32 values
+// were verified against the pinned exe (kFsrScaleSeriesS reads 0x3F2AAAAB in the file).
+inline constexpr uint32_t kFsrScaleSeriesS = 0x0615'D95C;
+inline constexpr uint32_t kFsrScaleDefault = 0x05FC'6ED8;
+
 // Photo camera object layout (all written by the camera update, read back by rendering).
 namespace cam {
 inline constexpr uint32_t kRight = 0x20;    // f32[4], xyz used, w kept
@@ -136,14 +168,75 @@ inline constexpr float kFovMax = 130.0f;
 
 // Photo state object layout (the menu's own values).
 namespace state {
-// Focus Distance, metres, and the menu slider's position behind it, 0..1 over
-// [kFocusMin, kFocusMax]. The slider position is the source: the metres and the photo
+// Focus Distance, metres, and the menu slider's position behind it, 0..1 over the range
+// lens_range.cpp keeps. The slider position is the source: the metres and the photo
 // camera's lens frame follow it.
 inline constexpr uint32_t kFocusMetres = 0x94;  // f32
 inline constexpr uint32_t kFocusSlider = 0x3A8; // f32
-inline constexpr float kFocusMin = 0.2f;
-inline constexpr float kFocusMax = 20.0f;
 } // namespace state
+
+// Pad object layout, as the controller update leaves it. A slot with no device is zeroed.
+namespace pad {
+inline constexpr uint32_t kSlots = 4;
+inline constexpr uint32_t kSlot = 0x2C;         // u32, 0..3
+inline constexpr uint32_t kButtons = 0x30;      // u32 bits: 2 LB, 3 RB, 4 Y, 5 B, 6 A, 7 X, 8 view,
+                                                // 9 L3, 10 R3, 11 menu, 12 up, 13 right, 14 down, 15 left
+inline constexpr uint32_t kSticks = 0x38;       // f32[4]: the sticks as the game reads them
+inline constexpr uint32_t kLeftTrigger = 0x48;  // f32 0..1
+inline constexpr uint32_t kRightTrigger = 0x4C; // f32 0..1
+inline constexpr uint32_t kConnected = 0x45C;   // u8
+inline constexpr uint32_t kRawSticks = 0x498;   // f32[4]: left x, left y, right x, right y (down = +y)
+} // namespace pad
+
+// Photo mode's native lens sliders (lens_range.cpp). Each camera frame the photo camera
+// director turns the eight slider positions into lens values, reading the limits from its
+// range record; as photo mode opens it does the reverse once. The script gets a copy of
+// the limits for its readouts, and sends its own copy of the positions on every change.
+namespace lens {
+inline constexpr uint32_t kApplyRva = 0x0425'C8C0; // (director, f32[8]): positions -> values
+inline constexpr uint8_t kApplyBytes[] = {0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00,
+                                          0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC, 0x24, 0xB0};
+inline constexpr uint32_t kInverseRva = 0x0425'D790; // (director, f32[8] out): values -> positions
+inline constexpr uint8_t kInverseBytes[] = {0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xD0, 0x00,
+                                            0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC, 0x24, 0xC0};
+inline constexpr uint32_t kRangesRva = 0x0451'72D0; // bool(f32[10] out), for the script
+inline constexpr uint8_t kRangesBytes[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE,
+                                           0xE8, 0x23, 0x4B, 0x95, 0x00, 0x48, 0x85, 0xC0};
+inline constexpr uint32_t kPushRva = 0x0450'70E0; // the script's "set camera settings" call
+inline constexpr uint8_t kPushBytes[] = {0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48,
+                                         0x8D, 0x6C, 0x24, 0x40, 0x48, 0x83, 0xE4, 0xE0};
+inline constexpr uint32_t kTextRva = 0x0375'8AE0; // the script's "text from key and values"
+inline constexpr uint8_t kTextBytes[] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0x4C, 0x24,
+                                         0x20, 0x45, 0x31, 0xC9, 0xE8, 0x0F, 0x00, 0x00};
+inline constexpr uint32_t kEaseRva = 0x03CD'03C0; // the script's "easing curve between two values"
+inline constexpr uint8_t kEaseBytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
+                                         0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x49, 0x48};
+inline constexpr uint32_t kEaseRowCurve = 0x16; // the menu rows' hold-to-repeat curve
+
+// The eight positions.
+inline constexpr uint32_t kLaneAperture = 2;
+inline constexpr uint32_t kLaneFocus = 6;
+// Director object.
+inline constexpr uint32_t kDirRange = 0x48;         // range record
+inline constexpr uint32_t kDirAperture = 0x1E8;     // f32 f-number
+inline constexpr uint32_t kDirFocus = 0x208;        // f32 metres
+inline constexpr uint32_t kDirEntryAperture = 0x428; // f32, the game's own as photo mode opened
+inline constexpr uint32_t kDirApertureKnee = 0x440; // f32, slider^2 where the range ends
+// Range record.
+inline constexpr uint32_t kRangeApertureMin = 0x74;
+inline constexpr uint32_t kRangeApertureMax = 0x78;
+inline constexpr uint32_t kRangeApertureOff = 0x7C; // past the knee
+// The script's copy: aperture, field of view, roll, focus, distance, lowest then highest.
+inline constexpr uint32_t kOutFocusMin = 6;
+inline constexpr uint32_t kOutFocusMax = 7;
+// Script arrays and boxed values.
+inline constexpr uint32_t kArrayCount = 0x8;  // u32
+inline constexpr uint32_t kArrayFirst = 0x28; // first element
+inline constexpr uint32_t kTypeKind = 0x1C;   // u32 in the type record at a box's +0
+inline constexpr uint32_t kKindFloat = 0x8000'000F;
+inline constexpr uint32_t kBoxValue = 0x8;
+inline constexpr uint32_t kMetresText = 0x0691'52B8; // text key of "<number> m"
+} // namespace lens
 
 // Script thread object layout.
 inline constexpr uint32_t kThreadScriptHash = 0x2B8;

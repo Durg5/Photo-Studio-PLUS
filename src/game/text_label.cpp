@@ -488,6 +488,47 @@ void text_label_report() noexcept
 
 uintptr_t text_label_widget() noexcept { return g_widget.load(std::memory_order_relaxed); }
 
+namespace {
+
+constexpr uint32_t kOffVisible = 0x155; // u8, on every widget
+std::atomic<bool> g_ui_seen{false};
+
+PhotoUi read_photo_ui() noexcept
+{
+    uintptr_t w = text_label_widget();
+    if (!w || core::read<uintptr_t>(w).value_or(0) != g_text_vtable)
+        return PhotoUi::Unknown;
+    for (int depth = 0; depth < 32; ++depth) {
+        const auto visible = core::read<uint8_t>(w + kOffVisible);
+        const auto parent = core::read<uintptr_t>(w + kOffParent);
+        if (!visible || !parent || (!*parent && depth == 0)) // not on any screen
+            return PhotoUi::Unknown;
+        if (!*visible)
+            return PhotoUi::Hidden;
+        if (!*parent)
+            return PhotoUi::Shown;
+        w = *parent;
+    }
+    return PhotoUi::Unknown;
+}
+
+} // namespace
+
+PhotoUi photo_ui_state() noexcept
+{
+    return g_ui_seen.load(std::memory_order_relaxed) ? read_photo_ui() : PhotoUi::Unknown;
+}
+
+void photo_ui_watch(bool fresh, bool shooting) noexcept
+{
+    if (fresh)
+        g_ui_seen.store(false, std::memory_order_relaxed);
+    if (shooting || g_ui_seen.load(std::memory_order_relaxed) || read_photo_ui() != PhotoUi::Shown)
+        return;
+    g_ui_seen.store(true, std::memory_order_relaxed);
+    PSP_INFO("photo screen: its visibility can be read");
+}
+
 // The game's own "resolve this widget's key again and redraw it" path, the same steps the
 // label takes when its words change: bind the hash with notify, refresh, mark dirty if the
 // refresh reported no layout change, then announce the Text property.

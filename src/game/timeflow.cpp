@@ -4,6 +4,8 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "game/follow.hpp"
+#include "game/photo_mode.hpp"
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
 
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 
@@ -66,6 +69,19 @@ constexpr bool kStallDiag = true;
 // the outstanding steps are known.
 constexpr bool kStallWatch = true; // retargeted: busy counters 3/4 of *(0x7C17A00)
 void trace_summary(const char* when) noexcept;
+void pose_service() noexcept;
+// ScriptCommand_TASK_SET_ANIM_RATE 0x04C03F00: set an anim-rate slot on a ped. Declared
+// here because the service runs from the time-module detour (the game update thread).
+using SetAnimRateFn = void(uint32_t id, uint32_t slot, uint32_t unused_r8, uint32_t flags_r9,
+                           float x0, float x1, float rate);
+SetAnimRateFn* g_set_anim_rate = nullptr;
+// Pose request for pose_service(): -1 idle, 0 freeze requested, 1 restore requested.
+std::atomic<int> g_pose_req{-1};
+std::atomic<uint32_t> g_pose_retries{0};
+std::atomic<uint32_t> g_pose_calls{0};
+// Nonzero while a freeze is active on that entity id (for the unload safety restore).
+std::atomic<uint32_t> g_pose_frozen_id{0};
+std::atomic<int> g_pose_on{1};
 void watch_print(const char* when) noexcept;
 void watch_unmatched(const char* when) noexcept;
 void dump_main_steps(const char* when) noexcept;
@@ -85,6 +101,55 @@ uintptr_t anchor_target(uint32_t rva, const uint8_t* opcode, size_t op_len, uint
     int32_t disp = 0;
     std::memcpy(&disp, bytes + disp_off, sizeof disp);
     return base + rva + ins_len + disp;
+}
+
+// --- engine frame-time clamp (10a, 09a q5 §2) ----------------------------------------------
+// GameTimeChannel_Advance clamps the raw frame time to [floor, 1/15 s] BEFORE multiplying by
+// the time scale. floor is f32[0x6847660] (0.333 ms, written at init) in regime A and
+// f32[0x6849844] (1/refresh setting) in regime B; the regime is u8[0x7453CC0]. The released
+// pass's scale must divide by the same clamped frame time, or each pass advances
+// clamp(real)/real x the slice (8x at 240 fps in regime B with a 30 Hz refresh setting).
+// The globals are trusted only when the init stores that write them match this build.
+constexpr float kFrameCap = 0.06666667f; // f32 0x3D888889 @ 0x6159EC0
+constexpr uint8_t kFloorAInit[] = {0xC7, 0x05};       // mov dword [rip+disp], imm32 @ 0x2226190
+constexpr uint8_t kRegimeInit[] = {0x0F, 0x94, 0x05}; // sete byte [rip+disp] @ 0x22261A2
+constexpr uint32_t kFloorBRva = 0x0684'9844;
+
+struct FrameClamp {
+    bool ok = false;
+    uintptr_t floor_a = 0, floor_b = 0, regime = 0;
+};
+
+const FrameClamp& frame_clamp() noexcept
+{
+    static const FrameClamp fc = [] {
+        FrameClamp c;
+        c.floor_a = anchor_target(0x0222'6190, kFloorAInit, sizeof kFloorAInit, 2, 10);
+        c.regime = anchor_target(0x0222'61A2, kRegimeInit, sizeof kRegimeInit, 3, 7);
+        c.ok = c.floor_a == core::image().base + 0x0684'7660 &&
+               c.regime == core::image().base + 0x0745'3CC0;
+        if (c.ok)
+            c.floor_b = core::image().base + kFloorBRva;
+        return c;
+    }();
+    return fc;
+}
+
+// The floor the engine applies to this pass's raw frame time, or 0 when unknown.
+float frame_floor(uint8_t* regime_out = nullptr) noexcept
+{
+    const FrameClamp& c = frame_clamp();
+    if (!c.ok)
+        return 0.0f;
+    uint8_t regime = 0;
+    float floor = 0.0f;
+    if (!core::guarded_copy(&regime, c.regime, 1))
+        return 0.0f;
+    if (!core::guarded_copy(&floor, regime ? c.floor_b : c.floor_a, sizeof floor))
+        return 0.0f;
+    if (regime_out)
+        *regime_out = regime;
+    return floor > 0.0f && floor < kFrameCap ? floor : 0.0f;
 }
 
 } // namespace
@@ -270,6 +335,7 @@ constexpr bool kKeepHoldAcrossPasses = false;
 
 uint64_t time_module_detour()
 {
+    pose_service(); // the game update thread: the only place the anim-rate call is safe
     const Resolved& r = resolved();
     g_update_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     g_last_pass_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -315,7 +381,12 @@ uint64_t time_module_detour()
         core::guarded_copy(&real_dt, r.render_clock + 0x0C, sizeof real_dt);
         if (real_dt > 0.0005f && real_dt < 0.5f) {
             const double want = slice + g_carry;
-            const double sc = want / real_dt;
+            // Divide by the frame time the engine will really scale (clamped, see frame_floor),
+            // not the raw one; without the clamp globals the old raw formula stays.
+            double eff = real_dt;
+            if (const float floor = frame_floor(); floor > 0.0f)
+                eff = std::clamp<double>(real_dt, floor, kFrameCap);
+            const double sc = want / eff;
             g_scale.store(static_cast<float>(sc < kMinScale ? kMinScale : (sc > 12.0 ? 12.0 : sc)),
                           std::memory_order_relaxed);
         }
@@ -338,6 +409,13 @@ uint64_t time_module_detour()
             if (slice > 0.0f) {
                 const double c = g_carry + slice - advanced;
                 g_carry = c > slice ? slice : (c < -slice ? -slice : c);
+                // Pass log (pass 11): what this pass really advanced against the slice
+                // asked for, and the carry feeding the next one - the numbers that expose
+                // "sometimes too long". First 16 passes and every 64th after.
+                const uint32_t n = g_released_passes.load(std::memory_order_relaxed) + 1;
+                if (n <= 16 || (n % 64u) == 0)
+                    PSP_INFO("pass %u: slice %.6f advanced %.6f carry %+.6f",
+                             n, slice, advanced, g_carry);
             }
         }
     }
@@ -619,7 +697,7 @@ constexpr bool kDrWatch = false;
 
 void watch_arm() noexcept
 {
-    if (!kStallDiag || !kDrWatch)
+    if constexpr (!kStallDiag || !kDrWatch) // C4127: fully-constexpr condition (both off)
         return;
     // 2026-12-16 live runs: an in-car released pass leaves one item in busy counter 4 of
     // *(0x7C17A00) (u32 at +0x10), which a world step (0x3D96050 -> 0x2BB54F0) waits on
@@ -1263,13 +1341,18 @@ constexpr bool kCameraStepsPausedPath = false;
 
 uint8_t camstep_detour(uint64_t a1)
 {
-    if (kCameraStepsPausedPath && g_release.load(std::memory_order_acquire)) {
-        uint64_t graph = 0;
-        uint32_t index = 0;
-        if (core::guarded_copy(&graph, a1, 8) && core::guarded_copy(&index, a1 + 8, 4) && graph) {
-            g_camstep_paused.fetch_add(1, std::memory_order_relaxed);
-            reinterpret_cast<SignalStepFn*>(core::image().base + 0x002B'5780)(graph, index, 0);
-            return 1;
+    // Observe-only experiment switch (off): folded behind `if constexpr` so its
+    // constexpr-off && chain does not trip MSVC C4127 (/W4+/WX).
+    if constexpr (kCameraStepsPausedPath) {
+        if (g_release.load(std::memory_order_acquire)) {
+            uint64_t graph = 0;
+            uint32_t index = 0;
+            if (core::guarded_copy(&graph, a1, 8) && core::guarded_copy(&index, a1 + 8, 4) &&
+                graph) {
+                g_camstep_paused.fetch_add(1, std::memory_order_relaxed);
+                reinterpret_cast<SignalStepFn*>(core::image().base + 0x002B'5780)(graph, index, 0);
+                return 1;
+            }
         }
     }
     g_camstep_normal.fetch_add(1, std::memory_order_relaxed);
@@ -1609,6 +1692,12 @@ struct BarrierGate {
     uint32_t index_off; // step index the gate releases
     uint32_t fn_rva;    // the slot's own completion fn
 };
+// Trap (pass 11): 0x04F4B6F0 is NOT a barrier arm. It is Slot40Record_Reset, a 63-byte
+// renderer-record leaf that initialises one 0x40-byte record inside a 40-record array;
+// calling it as a barrier release corrupts that array. The real pair is
+// BarrierSlots_Arm4 0x009DE520 + Barrier_Arrive 0x02096E10 (lock dec [graph+0x39E0]; at
+// old == 1 release the gate step). The three fns below are the slots' own completion fns
+// and are byte-gated at the call site.
 constexpr BarrierGate kGates[3] = {
     {0x3970, 0x38D4, 0x0209'75B0},
     {0x39E0, 0x38D8, 0x0209'75D0},
@@ -1692,6 +1781,434 @@ LONG CALLBACK fault_handler(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+namespace {
+// --- secondary motion (hair / ped cloth) step time (10a) ----------------------------------
+// The whole hair/cloth chain reads no clock: its step time is one float, copied by the
+// component pre-step (class_146678bd0::vf2 0x48B63F0) from its caller's step context
+// [ctx+0xC] into this+0x50 (0x48B640F, the only writer), and handed to the job by vf5.
+// During a long exposure that context may not carry the world's step (hair whips and flips
+// while the body moves one slice per frame). While released passes run, the field is set to
+// what the main game clock advanced this pass (= the body's step), only when the two
+// differ. `hair_dt` under [photo]: 1 = on (default), 0 = log only.
+constexpr uint8_t kSecMotionBytes[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xF6,
+                                       0x41, 0x54, 0x01, 0x48, 0x8B, 0x79, 0x40, 0x48};
+using SecMotionFn = uint64_t(uint64_t, uint64_t, uint64_t, uint64_t);
+SecMotionFn* g_secmotion_orig = nullptr;
+std::atomic<int> g_hair_mode{1};
+std::atomic<uint32_t> g_hair_calls{0}, g_hair_fixed{0}, g_hair_lines{0};
+std::atomic<float> g_hair_ctx_min{0.0f}, g_hair_ctx_max{0.0f};
+constexpr uint32_t kHairLines = 48;
+// Clock dt fields (+0x0C of each clock block, 03 §1.1 / 09a q5): unscaled sim, fixed-step
+// (published even while held), render. Read only for the log.
+constexpr uint32_t kUnscaledDtRva = 0x0A94'3774;
+constexpr uint32_t kFixedDtRva = 0x0A95'8364;
+constexpr uint32_t kRenderDtRva = 0x0A94'3794;
+
+float read_f32(uintptr_t addr) noexcept
+{
+    float v = 0.0f;
+    if (!addr || !core::guarded_copy(&v, addr, sizeof v))
+        return 0.0f;
+    return v;
+}
+
+void atomic_min_max(float v) noexcept
+{
+    float lo = g_hair_ctx_min.load(std::memory_order_relaxed);
+    while ((lo == 0.0f || v < lo) && !g_hair_ctx_min.compare_exchange_weak(lo, v)) {
+    }
+    float hi = g_hair_ctx_max.load(std::memory_order_relaxed);
+    while (v > hi && !g_hair_ctx_max.compare_exchange_weak(hi, v)) {
+    }
+}
+
+// --- freeze the player's hair / clothes during an exposure (10c §2) ----------------------
+// A secondary-motion component's owner is *(comp+0x38) (stored by the base ctor at
+// 0x4FF26C9). Whether an owner belongs to the player is decided once per owner: the owner is
+// the player's person object, or holds a pointer to it or its entity id (+0x9C) in its 168
+// bytes. The player's components then get no step at all during released passes (no job is
+// submitted, the strands keep the shutter pose). `freeze_player_hair` under [photo].
+// freeze_all_hair (default 1): skip EVERY secondary-motion step during the shot window,
+// not just owner-matched ones. The 2026-12-20 field log proved the owner heuristic below
+// matched 0 of 64+ components ("other (no link)" on every verdict) and a missed component
+// then whipped through 25..90 ms caller steps per pass against an 8.3 ms world slice.
+std::atomic<int> g_freeze_all{1};
+std::atomic<int> g_freeze_hair{1};
+std::atomic<uint32_t> g_frozen_steps{0};
+struct OwnerVerdict {
+    uint64_t owner;
+    bool player;
+};
+std::mutex g_owner_mutex;
+OwnerVerdict g_owner_cache[128];
+uint32_t g_owner_count = 0;
+uintptr_t g_owner_ped = 0; // the person object the cache was built for
+
+bool owner_is_player(uint64_t owner, uint64_t self) noexcept
+{
+    const uintptr_t ped = follow_player_ped();
+    if (!ped || !owner)
+        return false;
+    std::lock_guard lock(g_owner_mutex);
+    if (g_owner_ped != ped) {
+        g_owner_ped = ped;
+        g_owner_count = 0;
+    }
+    for (uint32_t i = 0; i < g_owner_count; ++i)
+        if (g_owner_cache[i].owner == owner)
+            return g_owner_cache[i].player;
+    uint32_t ped_id = 0;
+    core::guarded_copy(&ped_id, ped + 0x9C, sizeof ped_id);
+    bool player = owner == ped;
+    int how = player ? 1 : 0;
+    uint8_t bytes[0xA8] = {};
+    if (!player && core::guarded_copy(bytes, owner, sizeof bytes)) {
+        for (size_t off = 0; off + 8 <= sizeof bytes && !player; off += 8) {
+            uint64_t q = 0;
+            std::memcpy(&q, bytes + off, 8);
+            if (q == ped) {
+                player = true;
+                how = 2;
+            }
+        }
+        for (size_t off = 0; off + 4 <= sizeof bytes && !player && ped_id; off += 4) {
+            uint32_t d = 0;
+            std::memcpy(&d, bytes + off, 4);
+            if (d == ped_id) {
+                player = true;
+                how = 3;
+            }
+        }
+    }
+    if (g_owner_count < 128)
+        g_owner_cache[g_owner_count++] = OwnerVerdict{owner, player};
+    static std::atomic<uint32_t> s_lines{0};
+    if (s_lines.fetch_add(1, std::memory_order_relaxed) < 64) {
+        uint64_t node = 0, container = 0;
+        core::guarded_copy(&node, self + 0x28, 8);
+        if (node)
+            core::guarded_copy(&container, node, 8);
+        PSP_INFO("freeze: comp %llx owner %llx container %llx -> %s (%s; ped %llx id %08X)",
+                 static_cast<unsigned long long>(self), static_cast<unsigned long long>(owner),
+                 static_cast<unsigned long long>(container), player ? "PLAYER" : "other",
+                 how == 1 ? "owner is ped" : how == 2 ? "ped pointer in owner" :
+                 how == 3 ? "ped id in owner" : "no link",
+                 static_cast<unsigned long long>(ped), ped_id);
+    }
+    return player;
+}
+
+// In a moving vehicle the frozen strands stay where they were in the world while the car
+// carries the head away, so there the hair is stepped instead, at exactly the world's step.
+// The step has to go in BEFORE the pre-step runs: vf2 copies [ctx+0xC] into this+0x50 and
+// submits the job itself (0x4FDED40 behind its dt>0 gate), so the old after-the-call
+// overwrite of +0x50 came too late and LOD-skipped callers still handed 25..90 ms steps
+// to an 8 ms world. `vehicle_hair` under [photo]: 1 (default) = step at the world step in
+// a vehicle, 0 = freeze as on foot.
+std::atomic<int> g_vehicle_hair{1};
+std::atomic<uint32_t> g_vehicle_steps{0}, g_vehicle_ctx_fixed{0};
+
+uint64_t secmotion_detour(uint64_t self, uint64_t ctx, uint64_t a3, uint64_t a4)
+{
+    if (g_vehicle_hair.load(std::memory_order_relaxed) && follow_in_vehicle() &&
+        g_release.load(std::memory_order_acquire) &&
+        g_slice.load(std::memory_order_relaxed) > 0.0f && self && ctx) {
+        const Resolved& r = resolved();
+        const float world_dt = read_f32(r.main_clock ? r.main_clock + 0x0C : 0);
+        const float ctx_dt = read_f32(ctx + 0x0C);
+        if (world_dt > 0.0f && ctx_dt > 0.0f) {
+            if (std::fabs(ctx_dt - world_dt) > world_dt * 0.02f) {
+                // Idempotent for every component sharing this context during the pass:
+                // all of them get the same world step.
+                core::guarded_store(ctx + 0x0C, &world_dt, sizeof world_dt);
+                g_vehicle_ctx_fixed.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_vehicle_steps.fetch_add(1, std::memory_order_relaxed);
+        }
+        return g_secmotion_orig(self, ctx, a3, a4);
+    }
+    // Freeze-all (freeze_all_hair, default 1): no secondary-motion step runs during a
+    // released window. The 2026-12-20 field log proved the owner heuristic below matches
+    // nothing (64+ components, all "no link") and every missed component then got the
+    // caller's wall-clock step (25..90 ms observed) once per pass: 6082 whipped steps in
+    // one 0.5 s exposure. Skipping the pre-step outright is deterministic, and the resume
+    // is seamless because the step field keeps its pre-shot value (no step is submitted,
+    // nothing is written).
+    if (g_freeze_all.load(std::memory_order_relaxed) &&
+        g_release.load(std::memory_order_acquire) &&
+        g_slice.load(std::memory_order_relaxed) > 0.0f && self) {
+        g_frozen_steps.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
+    if (g_freeze_hair.load(std::memory_order_relaxed) && g_release.load(std::memory_order_acquire) &&
+        g_slice.load(std::memory_order_relaxed) > 0.0f && self) {
+        uint64_t owner = 0;
+        if (core::guarded_copy(&owner, self + 0x38, 8) && owner_is_player(owner, self)) {
+            g_frozen_steps.fetch_add(1, std::memory_order_relaxed);
+            return 1;
+        }
+    }
+    const uint64_t result = g_secmotion_orig(self, ctx, a3, a4);
+    if (!g_release.load(std::memory_order_acquire) || !self || !ctx)
+        return result;
+    const float ctx_dt = read_f32(ctx + 0x0C);
+    if (!(ctx_dt > 0.0f))
+        return result; // vf2 submitted no step (0x48B6422)
+    const Resolved& r = resolved();
+    const float main_dt = read_f32(r.main_clock ? r.main_clock + 0x0C : 0);
+    g_hair_calls.fetch_add(1, std::memory_order_relaxed);
+    atomic_min_max(ctx_dt);
+    const bool differs = main_dt > 0.0f && std::fabs(ctx_dt - main_dt) > main_dt * 0.02f;
+    const bool fix = differs && g_hair_mode.load(std::memory_order_relaxed) == 1;
+    static std::atomic<uint32_t> s_plain{0};
+    if (g_hair_calls.load(std::memory_order_relaxed) == 1)
+        s_plain.store(0, std::memory_order_relaxed);
+    const bool want_line = differs || s_plain.fetch_add(1, std::memory_order_relaxed) < 4;
+    if (want_line && g_hair_lines.fetch_add(1, std::memory_order_relaxed) < kHairLines) {
+        const uintptr_t base = core::image().base;
+        PSP_INFO("hair: pass %u comp %llx ctx dt %.6f main %.6f unscaled %.6f fixed %.6f "
+                 "render %.6f%s",
+                 g_released_passes.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(self), ctx_dt, main_dt,
+                 read_f32(base + kUnscaledDtRva), read_f32(base + kFixedDtRva),
+                 read_f32(base + kRenderDtRva), fix ? " -> set to main" : "");
+    }
+    if (fix) {
+        core::guarded_store(self + 0x50, &main_dt, sizeof main_dt);
+        g_hair_fixed.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+void hair_reset() noexcept
+{
+    g_hair_calls.store(0, std::memory_order_relaxed);
+    g_hair_fixed.store(0, std::memory_order_relaxed);
+    g_hair_lines.store(0, std::memory_order_relaxed);
+    g_hair_ctx_min.store(0.0f, std::memory_order_relaxed);
+    g_hair_ctx_max.store(0.0f, std::memory_order_relaxed);
+    uint8_t regime = 0;
+    const float floor = frame_floor(&regime);
+    PSP_INFO("time: frame clamp %s, regime %c, floor %.6f s (A %.6f, B %.6f), hair_dt %d",
+             frame_clamp().ok ? "found" : "NOT found (raw formula)", regime ? 'B' : 'A', floor,
+             read_f32(frame_clamp().floor_a), read_f32(frame_clamp().floor_b),
+             g_hair_mode.load(std::memory_order_relaxed));
+}
+
+void hair_summary() noexcept
+{
+    PSP_INFO("hair: %u steps, %u set to the world step, context dt %.6f..%.6f s",
+             g_hair_calls.load(std::memory_order_relaxed),
+             g_hair_fixed.load(std::memory_order_relaxed),
+             g_hair_ctx_min.load(std::memory_order_relaxed),
+             g_hair_ctx_max.load(std::memory_order_relaxed));
+}
+} // namespace
+
+namespace {
+// --- exact world steps (09a q5 §2/§7.2) --------------------------------------------------
+// The scale route makes each pass advance clamp(raw now) x slice / clamp(raw last frame):
+// capture frames vary, so passes ranged 0.33..80 ms for an 8 ms slice (Dec 20 log), and hair
+// kicked forward on every uneven step. GameTimeChannel_Advance(clock, raw dt, scale, clamp)
+// with clamp 0 advances by exactly raw x scale, so during engine-timed passes the gameplay
+// clock and the second scaled clock get (slice, 1.0, 0): every pass is exactly one slice.
+// The first passes ramp from the last running frame time down to the slice, so the change
+// of step is gradual (it falls in the settle run). Real-time clocks are left alone (10a).
+constexpr uint8_t kAdvanceBytes[] = {0x45, 0x84, 0xC9, 0x74, 0x51};
+using AdvanceFn = uint64_t(uint64_t clock, float dt_raw, float scale, uint8_t clamp);
+AdvanceFn* g_advance_orig = nullptr;
+constexpr uint32_t kGameplayClockRva = 0x0ABB'EF40;
+constexpr uint32_t kScaled2ClockRva = 0x0856'C6B4;
+constexpr uint32_t kRampPasses = 12;
+std::atomic<float> g_ramp_from{0.0f};
+std::atomic<uint32_t> g_exact_steps{0};
+
+uint64_t advance_detour(uint64_t clock, float dt_raw, float scale, uint8_t clamp)
+{
+    if (g_release.load(std::memory_order_acquire)) {
+        const float slice = g_slice.load(std::memory_order_relaxed);
+        const uintptr_t base = core::image().base;
+        if (slice > 0.0f && (clock == base + kGameplayClockRva || clock == base + kScaled2ClockRva)) {
+            float step = slice;
+            const uint32_t pass = g_released_passes.load(std::memory_order_relaxed);
+            const float from = g_ramp_from.load(std::memory_order_relaxed);
+            if (pass < kRampPasses && from > slice) {
+                const float t = static_cast<float>(pass + 1) / static_cast<float>(kRampPasses + 1);
+                step = from * std::pow(slice / from, t);
+            }
+            if (clock == base + kGameplayClockRva)
+                g_exact_steps.fetch_add(1, std::memory_order_relaxed);
+            return g_advance_orig(clock, step, 1.0f, 0);
+        }
+    }
+    return g_advance_orig(clock, dt_raw, scale, clamp);
+}
+} // namespace
+
+namespace {
+// --- hold the player's car controls during an exposure (10c §4) --------------------------
+// Every vehicle control write funnels through 0x5299CA0(ctrl, property key, &value8, flags,
+// flags). Photo mode takes the pad, so during a long exposure the car's throttle, brake,
+// steering, handbrake and yaw fall to zero and it coasts (the driver leans, hair flies
+// forward). The last values written before photo mode opened are kept, and during engine-
+// timed passes every write of those five to the player's car gets the kept value.
+// `hold_vehicle_controls` under [photo].
+constexpr uint8_t kPropSetBytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                     0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8};
+using PropSetFn = uint64_t(uint64_t ctrl, uint64_t key, void* value, uint32_t a4, uint32_t a5);
+PropSetFn* g_propset_orig = nullptr;
+constexpr uint64_t kControlKeys[5] = {0xEA0151DC00000000ull, 0x0E83633C00000000ull,
+                                      0x74D5E09100000000ull, 0x281E61A500000000ull,
+                                      0xFDFFBE3000000000ull};
+constexpr const char* kControlNames[5] = {"throttle", "brake", "steering", "handbrake", "yaw"};
+std::atomic<int> g_hold_controls{1};
+std::atomic<uint64_t> g_ctrl_value[5]{};
+std::atomic<bool> g_ctrl_have[5]{};
+std::atomic<uint64_t> g_ctrl_obj{0};
+std::atomic<uint32_t> g_ctrl_held{0};
+
+int control_index(uint64_t key) noexcept
+{
+    for (int i = 0; i < 5; ++i)
+        if (kControlKeys[i] == key)
+            return i;
+    return -1;
+}
+
+uint64_t propset_detour(uint64_t ctrl, uint64_t key, void* value, uint32_t a4, uint32_t a5)
+{
+    const uintptr_t mine = follow_vehicle_ctrl();
+    if (mine && ctrl == mine && value) {
+        const int i = control_index(key);
+        if (i >= 0) {
+            if (g_release.load(std::memory_order_acquire)) {
+                if (g_hold_controls.load(std::memory_order_relaxed) &&
+                    g_slice.load(std::memory_order_relaxed) > 0.0f &&
+                    g_ctrl_have[i].load(std::memory_order_relaxed) &&
+                    g_ctrl_obj.load(std::memory_order_relaxed) == ctrl) {
+                    uint64_t held = g_ctrl_value[i].load(std::memory_order_relaxed);
+                    g_ctrl_held.fetch_add(1, std::memory_order_relaxed);
+                    return g_propset_orig(ctrl, key, &held, a4, a5);
+                }
+            } else if (!photo_camera_live()) {
+                uint64_t v = 0;
+                if (core::guarded_copy(&v, reinterpret_cast<uintptr_t>(value), sizeof v)) {
+                    if (g_ctrl_obj.exchange(ctrl, std::memory_order_relaxed) != ctrl)
+                        for (auto& h : g_ctrl_have)
+                            h.store(false, std::memory_order_relaxed);
+                    g_ctrl_value[i].store(v, std::memory_order_relaxed);
+                    g_ctrl_have[i].store(true, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return g_propset_orig(ctrl, key, value, a4, a5);
+}
+
+void controls_report(const char* when) noexcept
+{
+    char line[512];
+    int n = std::snprintf(line, sizeof line, "controls %s: obj %llx", when,
+                          static_cast<unsigned long long>(g_ctrl_obj.load()));
+    for (int i = 0; i < 5 && n > 0 && n < static_cast<int>(sizeof line); ++i) {
+        const uint64_t v = g_ctrl_value[i].load(std::memory_order_relaxed);
+        float lo = 0.0f, hi = 0.0f;
+        std::memcpy(&lo, &v, 4);
+        std::memcpy(&hi, reinterpret_cast<const char*>(&v) + 4, 4);
+        n += std::snprintf(line + n, sizeof line - n, ", %s %s%016llx (%.3f|%.3f)", kControlNames[i],
+                           g_ctrl_have[i].load() ? "" : "none ", static_cast<unsigned long long>(v),
+                           lo, hi);
+    }
+    PSP_INFO("%s", line);
+}
+} // namespace
+
+namespace {
+// --- pose freeze: TASK_SET_ANIM_RATE 0x04C03F00 ------------------------------------------
+// Body read from the pinned exe: mov ebp,ecx (arg 1: entity id), mov esi,edx (arg 2: the
+// rate slot id), mov ebx,r9d (arg 4), vmovaps xmm6,xmm2 -> the rate is the third
+// FLOAT-class argument. It resolves (thread ctx, id), then for object type 0xFB writes the
+// rate verbatim into the id-matched 12-byte records' f32 at +0x4C (no clamp: 0.0 freezes
+// the slot) and for type 0x2a tail-calls 0x19BBD00(obj, slot, -, flags, rate). The body
+// reads no stack arguments, so passing neutral zeros everywhere except id and rate covers
+// the whole observed register set. Called only from the time-module detour (a game update
+// thread, the TLS context the resolver wants), SEH-guarded: a fault disables the feature
+// instead of taking the game down. Byte-gated at the prologue.
+constexpr uint32_t kSetAnimRateRva = 0x04C0'3F00;
+constexpr uint8_t kSetAnimRateBytes[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48,
+                                         0x83, 0xEC, 0x40, 0xC5, 0xF8, 0x29, 0x74};
+
+void pose_service() noexcept
+{
+    const int req = g_pose_req.exchange(-1, std::memory_order_acq_rel);
+    if (req < 0 || !g_set_anim_rate)
+        return;
+    const uintptr_t ped = follow_player_ped();
+    uint32_t id = 0;
+    if (!ped || !core::guarded_copy(&id, ped + 0x9C, sizeof id) || !id) {
+        // The ped id may not be resolved yet (release start) or may be gone (photo close);
+        // retry a bounded number of updates so a restore can never be lost silently.
+        if (g_pose_retries.fetch_add(1, std::memory_order_relaxed) < 32) {
+            g_pose_req.store(req, std::memory_order_release);
+        } else {
+            PSP_WARN("pose: no ped id; anim rate %s not sent", req == 0 ? "freeze" : "RESTORE");
+        }
+        return;
+    }
+    const float rate = req == 0 ? 0.0f : 1.0f;
+    // The slot is the record id at +0x44 and the live ids are not mapped yet, so every
+    // plausible one is written: an unmatched slot is a no-op on the game side.
+    // The record key at rec+0 is data-driven (the sibling network caller passes key
+    // PAIRS from its own 12-byte records), so a narrow index sweep 0..15 is used: the
+    // 0xFB path is a strict no-op on unmatched keys, while the 0x2a path defers to a
+    // checker that may allocate - hence narrow, not exhaustive. The log line makes a
+    // miss visible instead of silent; if the pose still drifts, widen via probe D1-p1
+    // (log the resolved record table) or switch to a store-site detour.
+    uint32_t n = 0;
+    __try {
+        for (uint32_t slot = 0; slot < 16; ++slot) {
+            g_set_anim_rate(id, slot, 0, 0, 0.0f, 0.0f, rate);
+            ++n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        PSP_WARN("pose: TASK_SET_ANIM_RATE faulted; pose freeze is off");
+        g_set_anim_rate = nullptr;
+        return;
+    }
+    g_pose_calls.fetch_add(n, std::memory_order_relaxed);
+    g_pose_retries.store(0, std::memory_order_relaxed);
+    g_pose_frozen_id.store(req == 0 ? id : 0, std::memory_order_release);
+    PSP_INFO("pose: anim rate %s for ped id %08X (%u slot call(s))",
+             req == 0 ? "frozen at 0.0" : "restored to 1.0", id, n);
+}
+} // namespace
+
+void timeflow_set_vehicle_hair(int on) noexcept
+{
+    g_vehicle_hair.store(on, std::memory_order_relaxed);
+}
+
+void timeflow_set_freeze_all(int on) noexcept
+{
+    g_freeze_all.store(on, std::memory_order_relaxed);
+}
+
+void timeflow_set_pose_freeze(int on) noexcept
+{
+    g_pose_on.store(on, std::memory_order_relaxed);
+}
+
+void timeflow_set_freeze(int hair, int controls) noexcept
+{
+    g_freeze_hair.store(hair, std::memory_order_relaxed);
+    g_hold_controls.store(controls, std::memory_order_relaxed);
+}
+
+void timeflow_set_hair_fix(int mode) noexcept
+{
+    g_hair_mode.store(mode, std::memory_order_relaxed);
+}
+
 bool timeflow_install() noexcept
 {
     if (!g_fault_veh)
@@ -1735,6 +2252,19 @@ bool timeflow_install() noexcept
         core::hook("step skip (trace)", 0x04E5'3A10, &skip_detour, &g_skip_orig,
                    std::span<const uint8_t>(kSkipBytes));
     }
+    if (core::image_matches(kSetAnimRateRva,
+                            std::span<const uint8_t>(kSetAnimRateBytes))) {
+        g_set_anim_rate = reinterpret_cast<SetAnimRateFn*>(core::image().at(kSetAnimRateRva));
+        PSP_INFO("pose: TASK_SET_ANIM_RATE bound at 0x%08X", kSetAnimRateRva);
+    } else {
+        PSP_WARN("pose: anim-rate site bytes differ; pose freeze is off");
+    }
+    core::hook("secondary motion pre-step", 0x048B'63F0, &secmotion_detour, &g_secmotion_orig,
+               std::span<const uint8_t>(kSecMotionBytes));
+    core::hook("game time channel advance", 0x0222'6040, &advance_detour, &g_advance_orig,
+               std::span<const uint8_t>(kAdvanceBytes));
+    core::hook("vehicle property set", 0x0529'9CA0, &propset_detour, &g_propset_orig,
+               std::span<const uint8_t>(kPropSetBytes));
     g_watchdog_thread = CreateThread(nullptr, 0, &watchdog_thread, nullptr, 0, nullptr);
     return g_watchdog_thread != nullptr;
 }
@@ -2000,6 +2530,23 @@ void timeflow_uninstall() noexcept
         CloseHandle(g_watchdog_thread);
         g_watchdog_thread = nullptr;
     }
+    // Safety net (hot-reload watcher): if the plugin unloads mid-shot, a frozen anim rate
+    // must not outlive us. The call is byte-gated and SEH-wrapped and may no-op from this
+    // thread (its entity lookup is thread-context sensitive) - worst case the rate stays
+    // until the ped respawns, and it is logged either way.
+    const uint32_t frozen = g_pose_frozen_id.exchange(0, std::memory_order_acq_rel);
+    if (frozen && g_set_anim_rate) {
+        uint32_t sent = 0;
+        __try {
+            for (uint32_t slot = 0; slot < 16; ++slot) {
+                g_set_anim_rate(frozen, slot, 0, 0, 0.0f, 0.0f, 1.0f);
+                ++sent;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            PSP_WARN("pose: unload-time anim rate restore faulted (id %08X)", frozen);
+        }
+        PSP_INFO("pose: anim rate restore at unload (id %08X, %u slot call(s))", frozen, sent);
+    }
     restore_held(resolved());
 }
 
@@ -2017,9 +2564,44 @@ uint32_t timeflow_passes() noexcept { return g_released_passes.load(std::memory_
 
 bool timeflow_released() noexcept { return g_release.load(std::memory_order_acquire); }
 
+namespace {
+// --- look commit before the first pass (pass 11) ---------------------------------------
+// A look/grade change is a fade on the UI stamp clock (0x0A958380), which advances every
+// rendered frame even while the world is held: pushed at the shutter it keeps evolving
+// THROUGH a long exposure, so early passes carry a different look than late ones (one root
+// cause of a wrong-looking exposure). The game's own completion is used, never a direct
+// bank write: FadeUpdate 0x03223E70 computes alpha = (clock - stamp) / duration and copies
+// bank B (+0x3B0) into bank A (+0x390) at alpha >= 1, zeroing the stamp. Backdating the
+// stamp past its duration lands there on the next tick. Duration 0 divides by zero inside
+// that function, so a zero/nonsense duration is left alone (the script never sends 0).
+void look_commit() noexcept
+{
+    const uintptr_t base = core::image().base;
+    uint64_t obj = 0;
+    uint32_t stamp = 0, dur = 0, now = 0;
+    if (!core::guarded_copy(&obj, base + sites::kPhotoState.target, 8) || !obj ||
+        !core::guarded_copy(&stamp, obj + sites::filter::kFadeStamp, sizeof stamp) ||
+        !core::guarded_copy(&dur, obj + sites::filter::kFadeDuration, sizeof dur) ||
+        !core::guarded_copy(&now, base + sites::kStampClock, sizeof now))
+        return;
+    if (stamp == 0 || dur == 0 || dur > 0x0FFF'FFFFu)
+        return;
+    const uint32_t backdate = now - dur - 1u;
+    core::guarded_store(obj + sites::filter::kFadeStamp, &backdate, sizeof backdate);
+    PSP_INFO("look: completed a %u-tick grade fade before the first pass", dur);
+}
+} // namespace
+
+void timeflow_look_commit() noexcept { look_commit(); }
+
 void timeflow_release(bool on) noexcept
 {
     if (on) {
+        look_commit();
+        if (g_pose_on.load(std::memory_order_relaxed)) {
+            g_pose_retries.store(0, std::memory_order_relaxed);
+            g_pose_req.store(0, std::memory_order_release); // freeze (pose_service)
+        }
         g_released_passes.store(0, std::memory_order_relaxed);
         g_rescues.store(0, std::memory_order_relaxed);
         g_game_ns.store(0, std::memory_order_relaxed);
@@ -2049,6 +2631,20 @@ void timeflow_release(bool on) noexcept
             r.owner.store(0, std::memory_order_relaxed);
             r.n.store(0, std::memory_order_relaxed);
         }
+        hair_reset();
+        {
+            // Last running frame time (the clock keeps its last dt while photo mode holds).
+            const float last = read_f32(core::image().base + kGameplayClockRva + 0x0C);
+            g_ramp_from.store(last > 0.0f && last < kFrameCap ? last : 0.0f,
+                              std::memory_order_relaxed);
+            g_exact_steps.store(0, std::memory_order_relaxed);
+            g_frozen_steps.store(0, std::memory_order_relaxed);
+            g_vehicle_steps.store(0, std::memory_order_relaxed);
+            g_vehicle_ctx_fixed.store(0, std::memory_order_relaxed);
+        g_pose_calls.store(0, std::memory_order_relaxed);
+            g_ctrl_held.store(0, std::memory_order_relaxed);
+            controls_report("at release");
+        }
         trace_summary("at release");
         if (kStallWatch)
             watch_arm();
@@ -2059,10 +2655,31 @@ void timeflow_release(bool on) noexcept
         if (kStallWatch && !g_wd_logged.load(std::memory_order_relaxed))
             watch_print("at release end");
         watch_disarm();
+        if (g_pose_on.load(std::memory_order_relaxed) && g_set_anim_rate) {
+            g_pose_retries.store(0, std::memory_order_relaxed);
+            g_pose_req.store(1, std::memory_order_release); // restore (pose_service)
+        }
         g_rel_end_ms.store(GetTickCount64(), std::memory_order_relaxed);
         g_fault_lines.store(0, std::memory_order_relaxed);
         g_post_logged.store(false, std::memory_order_relaxed);
         camstep_print("at release end");
+        hair_summary();
+        PSP_INFO("time: %u exact world steps (hook %s), ramp from %.6f s",
+                 g_exact_steps.load(std::memory_order_relaxed),
+                 g_advance_orig ? "on" : "OFF", g_ramp_from.load(std::memory_order_relaxed));
+        PSP_INFO("freeze: %u secondary-motion steps skipped (all %d, player %d); controls: %u "
+                 "writes held (hold %d, hook %s, car ctrl %llx)",
+                 g_frozen_steps.load(std::memory_order_relaxed), g_freeze_all.load(),
+                 g_freeze_hair.load(), g_ctrl_held.load(std::memory_order_relaxed),
+                 g_hold_controls.load(), g_propset_orig ? "on" : "OFF",
+                 static_cast<unsigned long long>(follow_vehicle_ctrl()));
+        PSP_INFO("vehicle hair: %u steps at the world step, %u context steps corrected "
+                 "(vehicle_hair %d, in vehicle %s)",
+                 g_vehicle_steps.load(std::memory_order_relaxed),
+                 g_vehicle_ctx_fixed.load(std::memory_order_relaxed), g_vehicle_hair.load(),
+                 follow_in_vehicle() ? "yes" : "no");
+        PSP_INFO("pose: %u anim-rate slot call(s) this shot (%s)", g_pose_calls.load(),
+                 g_set_anim_rate ? "bound" : "not bound");
         PSP_INFO("time: world ran for %u passes, %.3f s of game time",
                  g_released_passes.load(std::memory_order_relaxed), timeflow_game_seconds());
     }

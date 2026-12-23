@@ -19,8 +19,9 @@ namespace capture {
 namespace {
 
 // How long the game's shutter call is held open for our own frames. It is the only time the
-// screen has no menu, legend or reticle on it.
-constexpr uint32_t kShutterWaitMs = 15'000;
+// screen has no menu, legend or reticle on it, so it covers the longest capture (each capture
+// has its own, shorter limit) instead of letting the menu back in after 15 s.
+constexpr uint32_t kShutterWaitMs = 240'000;
 // Off: holding the take at pending did not keep photo mode's UI hidden (the menu came back
 // during the exposure), and the in-car stall happened all the same.
 constexpr bool kAsyncLongExposure = false;
@@ -92,12 +93,20 @@ long take_screenshot_detour(void* user, void* result)
     // them back the moment it returns. So the frames have to be taken inside this call: a
     // request that returns at once lets the menu reappear halfway through an accumulation,
     // which is exactly how it ended up in the picture.
-    const bool async = kAsyncLongExposure || (kAsyncInVehicle && game::follow_in_vehicle());
-    if (async && grab_exposure_us() > 0 && g_take_hooked.load(std::memory_order_relaxed)) {
-        g_async_started = GetTickCount64();
-        g_async_ticket.store(grab_capture_start(), std::memory_order_release);
-        PSP_INFO("shutter: long exposure runs beside the game; the take waits for it");
-        return 0;
+    // Both switches constexpr-off folds the old `if (async && ...)` to a constant
+    // conditional, which MSVC /W4+/WX rejects (C4127). Wrapping the fold in `if constexpr`
+    // keeps the async path documented and switchable and warning-clean in every flag state.
+    if constexpr (kAsyncLongExposure || kAsyncInVehicle) {
+        // Ternary, not a || chain: with both switches off a chain folds `async` to a
+        // constant and the if below becomes a constant conditional again (C4127, /WX).
+        // Selecting the runtime call keeps the condition non-constant in every switch state.
+        const bool async = kAsyncLongExposure ? true : game::follow_in_vehicle();
+        if (async && grab_exposure_us() > 0 && g_take_hooked.load(std::memory_order_relaxed)) {
+            g_async_started = GetTickCount64();
+            g_async_ticket.store(grab_capture_start(), std::memory_order_release);
+            PSP_INFO("shutter: long exposure runs beside the game; the take waits for it");
+            return 0;
+        }
     }
     const ULONGLONG started = GetTickCount64();
     HeapToken token{-1, -1};
