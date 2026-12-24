@@ -62,6 +62,11 @@ inline constexpr uint8_t op_vmovss[] = {0xC5, 0xFA, 0x10, 0x35};
 inline constexpr uint8_t op_cmp_byte_imm[] = {0x80, 0x3D};
 inline constexpr uint8_t op_lea_rcx[] = {0x48, 0x8D, 0x0D};
 inline constexpr uint8_t op_mov_rax[] = {0x48, 0x8B, 0x05};
+inline constexpr uint8_t op_mov_rdx[] = {0x48, 0x8B, 0x15};
+inline constexpr uint8_t op_mov_r15[] = {0x4C, 0x8B, 0x3D};
+inline constexpr uint8_t op_mov_eax[] = {0x8B, 0x05};
+inline constexpr uint8_t op_mov_edx[] = {0x8B, 0x15};
+inline constexpr uint8_t op_mov_esi[] = {0x8B, 0x35};
 // The upscaler API's dispatch import thunk: jmp [import slot], then int3 padding.
 inline constexpr uint8_t upscale_dispatch[] = {0xFF, 0x25, 0x22, 0x40, 0x85, 0x00, 0xCC, 0xCC,
                                                0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
@@ -123,6 +128,19 @@ inline constexpr Anchor kRenderClock{"render clock", 0x0222'67BF, bytes::op_lea_
 inline constexpr Anchor kPhotoState{"photo state object", 0x04E6'BE00, bytes::op_mov_rax, 3, 7, 0x098C'14C8};
 inline constexpr Anchor kTimeScaleLock{"time-scale lock", 0x03E9'57B9, bytes::op_cmp_byte_imm, 2, 7, 0x098F'8278};
 
+// What keeps photo mode shut (unlock.cpp). The running mode's script id sits in the mission
+// state; feature locks are a sorted {u32 id, u32 holders} list; contexts are ids the game
+// turns on and off, one table for those that are on and one for the callbacks listening.
+inline constexpr Anchor kMissionState{"mission state", 0x0235'6827, bytes::op_mov_rdx, 3, 7, 0x0AAE'3B70};
+inline constexpr Anchor kFeatureLocks{"feature locks", 0x0235'680A, bytes::op_mov_rax, 3, 7, 0x0A02'D008};
+inline constexpr Anchor kContextOnGroups{"active contexts (size)", 0x02A2'06F3, bytes::op_mov_esi, 2, 6, 0x07BC'5D10};
+inline constexpr Anchor kContextOn{"active contexts", 0x02A2'0713, bytes::op_mov_r15, 3, 7, 0x07BC'5D18};
+inline constexpr Anchor kContextCallsGroups{"context callbacks (size)", 0x02A2'04D4, bytes::op_mov_edx, 2, 6, 0x07BC'5D40};
+inline constexpr Anchor kContextCalls{"context callbacks", 0x02A2'04DA, bytes::op_mov_rcx, 3, 7, 0x07BC'5D48};
+inline constexpr Anchor kCutscene{"running cutscene", 0x04DA'3590, bytes::op_mov_eax, 2, 6, 0x0800'2EDC};
+// Which photo mode is asked for: bit 5 the full one, bit 4 the phone's.
+inline constexpr Anchor kPhotoRequest{"photo mode request", 0x0088'5D90, bytes::op_mov_al_byte, 2, 6, 0x0A02'CF1C};
+
 // Plain constants.
 inline constexpr uint32_t kCamVtable = 0x063D'96D0;       // photo camera class vtable (rva)
 inline constexpr uint32_t kPhotoStateVtable = 0x063D'97E0; // photo state object vtable (rva)
@@ -146,7 +164,7 @@ inline constexpr uint32_t kFadeDuration = 0x428; // u32, same ticks
 // rendered frame even while the world is held, and filter fade stamps/durations are
 // expressed in its ticks (pass 11, 05q S6.1).
 inline constexpr uint32_t kStampClock = 0x0A95'8380;
-// FSR render-scale constants read by RenderFsrUpscaleState_ComputeRenderSize 0x028EF680
+// FSR render-scale constants read by 0x028EF680
 // (its object +0x90 is the Series-S flag): 2/3 on Series S, 1.0 elsewhere. The f32 values
 // were verified against the pinned exe (kFsrScaleSeriesS reads 0x3F2AAAAB in the file).
 inline constexpr uint32_t kFsrScaleSeriesS = 0x0615'D95C;
@@ -237,6 +255,55 @@ inline constexpr uint32_t kKindFloat = 0x8000'000F;
 inline constexpr uint32_t kBoxValue = 0x8;
 inline constexpr uint32_t kMetresText = 0x0691'52B8; // text key of "<number> m"
 } // namespace lens
+
+// Photo mode's locks (unlock.cpp).
+namespace unlock {
+// (menu data, u8 available): the pause menu's "photo mode available" value.
+inline constexpr uint32_t kMenuEntryRva = 0x023A'D350;
+inline constexpr uint8_t kMenuEntryBytes[] = {0x48, 0x83, 0xC1, 0x09, 0x41, 0xB8, 0xD2, 0x6A,
+                                              0xC4, 0x01, 0xE9, 0xE1, 0xFE, 0xFF, 0xFF};
+inline constexpr uint32_t kRegisterRva = 0x02A1'F960; // (context, on clear, on set)
+inline constexpr uint8_t kRegisterBytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                             0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8};
+inline constexpr uint32_t kDeleteRva = 0x02A2'0110; // (context)
+inline constexpr uint8_t kDeleteBytes[] = {0x56, 0x57, 0x8B, 0x15, 0x28, 0x5C, 0x1A, 0x05,
+                                           0x85, 0xD2, 0x0F, 0x84, 0xDF, 0x00, 0x00, 0x00};
+// (photo state, u8 on): counts who wants the photo camera restricted.
+inline constexpr uint32_t kRestrictRva = 0x0321'1BF0;
+inline constexpr uint8_t kRestrictBytes[] = {0x8B, 0x81, 0x2C, 0x04, 0x00, 0x00, 0x84, 0xD2,
+                                             0x74, 0x04, 0xFF, 0xC0, 0xEB, 0x0F, 0x83, 0xF8};
+// (photo state): each frame, decides between the free photo camera and one that only holds
+// the view photo mode was opened from. The view must come from the usual third person camera
+// to get the free one, so every cutscene got the other.
+inline constexpr uint32_t kChooseRva = 0x0322'3910;
+inline constexpr uint8_t kChooseBytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                           0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58};
+inline constexpr uint32_t kRequestFull = 0x20;       // bits of kPhotoRequest
+inline constexpr uint32_t kRequestPhone = 0x10;
+inline constexpr uint32_t kCamera = 0x2D0;           // pointer
+inline constexpr uint32_t kRestrictCount = 0x42C;    // u32 in the photo state
+inline constexpr uint32_t kStateFlags = 0x434;       // u8
+inline constexpr uint8_t kStateActive = 0x02;
+inline constexpr uint8_t kStateWasActive = 0x04;     // the camera already exists
+inline constexpr uint32_t kChoiceFlags = 0x435;      // u8
+inline constexpr uint8_t kChoiceFixed = 0x02;
+inline constexpr uint8_t kChoiceFree = 0x04;
+inline constexpr uint8_t kChoiceLens = 0x40;         // the lens rows may be used
+inline constexpr uint32_t kLensFlags = 0x436;        // u8
+inline constexpr uint8_t kLensSceneView = 0x01;      // locks them: opened from a scene's camera
+inline constexpr uint8_t kLensLocked = 0x02;
+inline constexpr uint32_t kLensRestrictCount = 0x430; // i32, locks them above 0
+inline constexpr uint32_t kContextBlocked = 0x8FF4'F449;    // on: photo mode may not start
+inline constexpr uint32_t kContextRestricted = 0x2DA5'7B6E; // on: it starts with a restricted camera
+inline constexpr uint32_t kPhotoModeLock = 0xE3EE'EB5E;     // the feature lock the first one holds
+inline constexpr uint32_t kStoryScript = 0x5B5E'EFFE;
+inline constexpr uint32_t kModeScript = 0x40; // u32 in the mission state
+inline constexpr uint32_t kLockList = 0x08;   // pointer
+inline constexpr uint32_t kLockCount = 0x10;  // u16
+inline constexpr uint32_t kOnStride = 24;
+inline constexpr uint32_t kCallsStride = 16;
+inline constexpr uint32_t kMaxGroups = 4096;
+} // namespace unlock
 
 // Script thread object layout.
 inline constexpr uint32_t kThreadScriptHash = 0x2B8;

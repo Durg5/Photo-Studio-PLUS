@@ -33,5 +33,7 @@ bool follow_in_vehicle() noexcept;
 // property object of the vehicle they drive (0 on foot or when unknown).
 uintptr_t follow_player_ped() noexcept;
 uintptr_t follow_vehicle_ctrl() noexcept;
+// Likewise its gearbox state, 0 when it has none.
+uintptr_t follow_vehicle_gearbox() noexcept;
 
 } // namespace game

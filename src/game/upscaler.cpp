@@ -6,6 +6,7 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/trace.hpp"
 #include "core/restore.hpp"
 #include "game/sites.hpp"
 
@@ -47,6 +48,7 @@ int32_t dispatch_detour(void* context, void* desc)
                 static uint32_t s_last[4] = {};
                 if (std::memcmp(sz, s_last, sizeof sz) != 0) {
                     std::memcpy(s_last, sz, sizeof sz);
+                    core::trace_quiet("upscaler", "renders %ux%u for %ux%u", sz[0], sz[1], sz[2], sz[3]);
                     if (sz[2] && sz[3])
                         PSP_INFO("upscaler: renders %ux%u for %ux%u output (%.0f%% scale)", sz[0], sz[1],
                                  sz[2], sz[3], 100.0 * sz[0] / sz[2]);
@@ -126,7 +128,7 @@ void upscaler_force_reset(bool on) noexcept
 }
 
 // --- Series S native render scale (pass 11) --------------------------------------------
-// RenderFsrUpscaleState_ComputeRenderSize 0x028EF680 returns f32 0x0615D95C (2/3) when its
+// 0x028EF680 returns f32 0x0615D95C (2/3) when its
 // object +0x90 Series-S flag is set, else f32 0x05FC6ED8 (1.0): stock photo mode on a
 // Series S renders at 2/3 and upscales (the 1712x960 capture). Patching the Series-S
 // constant to 1.0 makes the game compute a native render size through its own path; on

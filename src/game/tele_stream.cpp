@@ -4,6 +4,7 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/trace.hpp"
 #include "core/settings.hpp"
 #include "game/follow.hpp"
 #include "game/photo_mode.hpp"
@@ -220,6 +221,11 @@ void tele_stream_camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     short_sample = false;
     g_limit.store(limiter.limit, std::memory_order_relaxed);
 
+    core::trace_quiet("memory",
+                      "video memory %.0f of %.0f MB, game textures %.0f of %.0f MB%s, zoom %.2fx, limit %.2fx",
+                      static_cast<double>(used) / kMb, static_cast<double>(budget) / kMb,
+                      static_cast<double>(pool_bytes) / kMb, static_cast<double>(pool_budget) / kMb,
+                      short_window ? " FULL" : "", zoom, limiter.limit);
     if (now - log_ms < kLogMs)
         return;
     const double used_mb = static_cast<double>(used) / kMb;
@@ -242,7 +248,7 @@ void tele_stream_camera_frame(uintptr_t cam_obj, bool fresh) noexcept
         pool_cap = core::read<uint32_t>(*pool + 0x0C).value_or(0);
     }
     const float given = limiter.limit > 0 ? std::min(window_zoom, limiter.limit) : window_zoom;
-    PSP_INFO("streaming: fov %.1f, player %.0f m, zoom asked %.1fx given %.1fx (limit %.1fx), "
+    PSP_DEBUG("streaming: fov %.1f, player %.0f m, zoom asked %.1fx given %.1fx (limit %.1fx), "
              "vram %.0f/%.0f MB (%.0f%%), game textures %.0f/%.0f MB%s, game scale %.2f over %+.0f MB, pool %u/%u, "
              "views %u limited %u",
              fov.value_or(-1.0f), player_distance(cam_obj), window_zoom, given, limiter.limit,

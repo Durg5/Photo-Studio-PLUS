@@ -5,6 +5,7 @@
 #include "core/image.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "core/trace.hpp"
 #include "game/camera.hpp"
 #include "game/photo_mode.hpp"
 #include "game/text_label.hpp"
@@ -718,7 +719,7 @@ void add_studio_row(void* controller, uintptr_t list, void* item) noexcept
                 at += std::snprintf(hex + at, sizeof hex - static_cast<size_t>(at), "%02X",
                                     b ? *b : 0);
             }
-            PSP_INFO("studio menu: row item 0x%llX desc +20 %08X, binding +18 0x%llX, +28 %02X, "
+            PSP_DEBUG("studio menu: row item 0x%llX desc +20 %08X, binding +18 0x%llX, +28 %02X, "
                      "head %s",
                      static_cast<unsigned long long>(it), peek(it + 0x20),
                      static_cast<unsigned long long>(peek_ptr(it + 0x18)),
@@ -898,7 +899,7 @@ void adopt_row(void* controller, uintptr_t list) noexcept
     set_label(reinterpret_cast<void*>(text), kRowLabelKey);
     if (value)
         set_label(reinterpret_cast<void*>(value), kRowValueKey);
-    PSP_INFO("studio row: last row %u of %u is ours (label 0x%llX, value 0x%llX, idle %.0f)",
+    PSP_DEBUG("studio row: last row %u of %u is ours (label 0x%llX, value 0x%llX, idle %.0f)",
              n - 1, n, static_cast<unsigned long long>(text),
              static_cast<unsigned long long>(value),
              g_row_idle_height.load(std::memory_order_relaxed));
@@ -1379,7 +1380,7 @@ void refresh_bar_texts() noexcept
                             static_cast<unsigned long long>(w),
                             g_bar_key[i].load(std::memory_order_relaxed));
     }
-    PSP_INFO("studio row: bottom bar texts%s", line);
+    PSP_DEBUG("studio row: bottom bar texts%s", line);
 }
 
 // Logs the bar's keys and words when any of them changes (the help line follows the
@@ -1414,6 +1415,41 @@ void bar_key_report() noexcept
         return;
     first = false;
     PSP_INFO("studio row: bottom bar keys%s", line);
+}
+
+// Super debug: every row of the tab on screen with the words it shows, a few times a second.
+// Rows of the other tabs keep the words they had when they were last on screen.
+void trace_rows() noexcept
+{
+    static uint64_t s_last = 0;
+    const uint64_t now = GetTickCount64();
+    if (!core::trace_on() || now - s_last < 200)
+        return;
+    s_last = now;
+    const uintptr_t list = g_pending_list.load(std::memory_order_relaxed);
+    if (!list || !is_photo_list(list))
+        return;
+    const uint32_t n = peek(list + kOffCount);
+    for (uint32_t i = 0; i < n && i < 24; ++i) {
+        const uintptr_t row = child_at(list, i);
+        uintptr_t texts[kMaxBarTexts]{};
+        uint32_t found = 0;
+        collect_texts(row, 0, texts, found);
+        char key[96] = "", value[256] = "";
+        int at = 0;
+        for (uint32_t k = 0; k < found; ++k) {
+            // Only the label's key: these widgets keep their words elsewhere than the help line does.
+            char words[64];
+            std::snprintf(words, sizeof words, "[%08X]", peek(texts[k] + kOffLabel));
+            if (k == 0)
+                std::snprintf(key, sizeof key, "menu %s", words);
+            else if (at < 180)
+                at += std::snprintf(value + at, sizeof value - static_cast<size_t>(at), "%s%s",
+                                    at ? " / " : "", words);
+        }
+        if (key[0])
+            core::trace_state(key, "%s", value[0] ? value : "(no words)");
+    }
 }
 
 // --- Where the selection lives (diagnostics) ------------------------------------------
@@ -1459,7 +1495,7 @@ void watch_target(uint32_t slot, const char* name, uintptr_t at, uint32_t size,
 void watch_poll() noexcept
 {
     const uint64_t now = GetTickCount64();
-    if (now - g_watch_ms < 250)
+    if (!core::log_debug() || now - g_watch_ms < 250)
         return;
     g_watch_ms = now;
     for (Watch& w : g_watch) {
@@ -1537,7 +1573,7 @@ void sync_help(uintptr_t list, uint32_t focus) noexcept
         }
         const bool ok = game::text_widget_reload(reinterpret_cast<void*>(w));
         if (s_widget != w)
-            PSP_INFO("studio help: line widget 0x%llX, reload %s",
+            PSP_DEBUG("studio help: line widget 0x%llX, reload %s",
                      static_cast<unsigned long long>(w), ok ? "ok" : "failed");
         s_widget = w;
         return;
@@ -1554,6 +1590,7 @@ void sync_help(uintptr_t list, uint32_t focus) noexcept
 uint32_t menu_camera_frame(const input::Pad& pad, uintptr_t cam_obj) noexcept
 {
     watch_poll();
+    trace_rows();
     uint32_t hide = 0;
     uintptr_t list = g_row_list.load(std::memory_order_relaxed);
     // The row only exists while photo mode's screen does; a list that no longer answers as
@@ -1576,7 +1613,7 @@ uint32_t menu_camera_frame(const input::Pad& pad, uintptr_t cam_obj) noexcept
             focused = height && *height >= (idle > 0.0f ? idle + kRowFocusGrowth : 170.0f);
             if (focused != g_row_focused.load(std::memory_order_relaxed)) {
                 g_row_focused.store(focused, std::memory_order_relaxed);
-                PSP_INFO("studio row: %s (height %.0f, y %.0f, %u of %u)", focused ? "focused" : "not focused",
+                PSP_DEBUG("studio row: %s (height %.0f, y %.0f, %u of %u)", focused ? "focused" : "not focused",
                          height ? *height : 0.0f, y ? *y : 0.0f, index, peek(list + kOffCount));
             }
         }
@@ -1612,7 +1649,7 @@ uint32_t menu_camera_frame(const input::Pad& pad, uintptr_t cam_obj) noexcept
         }
         if (focused_x != g_x_focused.exchange(focused_x, std::memory_order_relaxed) &&
             focused_x != UINT32_MAX)
-            PSP_INFO("studio row: %s focused", kExtraSpecs[focused_x].label);
+            PSP_DEBUG("studio row: %s focused", kExtraSpecs[focused_x].label);
         if (focused_x != UINT32_MAX) {
             hide |= XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT;
             if (pad.pressed & XINPUT_GAMEPAD_DPAD_RIGHT)
@@ -1791,7 +1828,7 @@ void menu_tick() noexcept
     if (rows != said_rows || fail != said_fail) {
         said_rows = rows;
         said_fail = fail;
-        PSP_INFO("studio menu: Studio rows appended %u, last failure step %u (fault 0x%08X at "
+        PSP_DEBUG("studio menu: Studio rows appended %u, last failure step %u (fault 0x%08X at "
                  "rva 0x%X, stage %u)",
                  rows, fail, g_fault_code.load(std::memory_order_relaxed),
                  g_fault_rva.load(std::memory_order_relaxed),
@@ -1801,13 +1838,13 @@ void menu_tick() noexcept
     const uint32_t inserts = g_list_inserts.load(std::memory_order_relaxed);
     if (inserts != said_inserts) {
         said_inserts = inserts;
-        PSP_INFO("studio menu: %u photo list fills (last size %d)", inserts,
+        PSP_DEBUG("studio menu: %u photo list fills (last size %d)", inserts,
                  g_last_index.load(std::memory_order_relaxed));
     }
     const uint64_t refills = g_refills.load(std::memory_order_relaxed);
     if (refills - reported_refills >= 500) {
         reported_refills = refills;
-        PSP_INFO("studio menu: %llu refills seen", static_cast<unsigned long long>(refills));
+        PSP_DEBUG("studio menu: %llu refills seen", static_cast<unsigned long long>(refills));
     }
 }
 

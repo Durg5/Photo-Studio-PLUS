@@ -3,6 +3,7 @@
 // Which part of a captured window is the game's picture. Pure arithmetic (tested offline).
 
 #include <cmath>
+#include <cstdlib>
 
 namespace capture {
 
@@ -29,7 +30,11 @@ inline Crop client_crop(const Rect& frame, const Rect& client, long w, long h) n
     const long left = client.left - frame.left, right = frame.right - client.right;
     const long top = client.top - frame.top, bottom = frame.bottom - client.bottom;
     Crop c;
-    if (left == 0 && right == 0 && top == 0 && bottom == 0)
+    // A borderless window on a scaled desktop: its size went through the scaling and back, and
+    // rounding took a pixel off. There is no frame to cut.
+    constexpr long kRounding = 2;
+    if (std::labs(left) <= kRounding && std::labs(right) <= kRounding &&
+        std::labs(top) <= kRounding && std::labs(bottom) <= kRounding)
         return c;
     c.kind = Crop::Kind::Refused;
     if (fw <= 0 || fh <= 0 || left < 0 || right < 0 || top < 0 || bottom < 0 || left > kSide ||

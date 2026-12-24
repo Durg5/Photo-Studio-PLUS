@@ -1,5 +1,6 @@
 #include "capture/dng.hpp"
 
+#include "capture/tone.hpp"
 #include "core/log.hpp"
 
 #ifndef NOMINMAX
@@ -18,7 +19,7 @@ namespace {
 
 constexpr uint32_t kBlack = 512;
 constexpr uint32_t kWhite = 16383;
-// Paper white lands here in the green plane; the rest is highlight headroom.
+// Paper white lands here in the green plane, or lower when the picture needs more headroom.
 constexpr float kTargetWhite = 0.75f;
 // Virtual sensor: full well sets the shot noise, read noise the floor.
 constexpr float kFullWellE = 48000.0f;
@@ -190,9 +191,12 @@ bool dng_write(const std::wstring& path, const DngShot& in, const DngRows& rows)
         if (!invert(kRgbToXyz, color_matrix))
             return false;
         const float iso = std::max(static_cast<float>(in.iso), 50.0f) / 100.0f;
-        const float gain = kTargetWhite * std::max(iso, 0.5f);
-        const float a = iso / kFullWellE;
-        const float b = (kReadNoiseE / kFullWellE) * (kReadNoiseE / kFullWellE) * iso * iso;
+        const float target = raw_white(kTargetWhite, in.peak * std::max(iso, 0.5f));
+        const float gain = target * std::max(iso, 0.5f);
+        // The noise follows the scale, so extra headroom does not make the picture grainier.
+        const float k = target / kTargetWhite;
+        const float a = iso / kFullWellE * k;
+        const float b = (kReadNoiseE / kFullWellE) * (kReadNoiseE / kFullWellE) * iso * iso * k * k;
         const float span = static_cast<float>(kWhite - kBlack);
         const uint64_t seed = 0x5053505241570001ull ^ w ^ (static_cast<uint64_t>(h) << 32);
 
@@ -239,7 +243,7 @@ bool dng_write(const std::wstring& path, const DngShot& in, const DngRows& rows)
         for (auto& r : color_matrix)
             for (float c : r)
                 cm.push_back(c);
-        const double baseline = -std::log2(kTargetWhite);
+        const double baseline = -std::log2(target);
 
         std::vector<Entry> ifd0 = {
             longs(254, {0}),
@@ -319,7 +323,8 @@ bool dng_write(const std::wstring& path, const DngShot& in, const DngRows& rows)
         ok = std::fclose(f) == 0 && ok;
         if (!ok)
             return false;
-        PSP_INFO("dng: %ux%u RGGB, %u strips, ISO %u, %.4f s%s", w, h, n_strips, in.iso, exposure,
+        PSP_INFO("dng: %ux%u RGGB, %u strips, ISO %u, %.4f s, white at %.3f, peak %.2f%s", w, h,
+                 n_strips, in.iso, exposure, target, in.peak,
                  in.hdr_source ? "" : " (SDR source: highlights above white were already tone mapped)");
         return true;
     } catch (...) {

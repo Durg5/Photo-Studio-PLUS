@@ -4,6 +4,7 @@
 // overlay moves it by, its words, and when a change takes effect. No system dependency.
 
 #include "core/ini_text.hpp"
+#include "core/looks.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -15,19 +16,20 @@
 namespace core {
 
 enum class Setting : uint8_t {
-    Format, Exposure, SuperRes, Follow, MotionBlur,
-    ExposureFps, ExposureFpsVehicle, Preroll, FreezeAllHair, FreezePlayerHair, FreezePose,
-    VehicleHair, HoldControls, HairStep,
+    Format, Exposure, SuperRes, Follow, MotionBlur, HoldExposure, HdrPhotos,
+    Look, LookStrength,
+    ExposureFps, ExposureFpsVehicle, RealTime, Preroll, FreezeAllHair, FreezePlayerHair, FreezePose,
+    VehicleHairSync, HoldControls, HairStep,
     Sharpen, FreshFrames, NativeScale, TeleLimit,
     FocusMax, ApertureMin, DriveSource,
-    WorldPool, DebugLog, OverlayKey,
+    WorldPool, DebugLog, SuperDebug, OverlayKey, HideNotice,
     Count
 };
 inline constexpr size_t kSettingCount = static_cast<size_t>(Setting::Count);
 
 enum class Applies : uint8_t { Now, NextPhoto, NextOpen, Restart };
 enum class Shown : uint8_t { OnOff, Number, Format, Shutter, Times, MotionBlur, Percent, PerSecond,
-                             Millis, Metres, FNumber, Pool, Key };
+                             Millis, Metres, FNumber, Pool, Key, Look };
 enum class Page : uint8_t { Photo, LongExposure, Detail, Camera, System, Count };
 inline constexpr size_t kPageCount = static_cast<size_t>(Page::Count);
 inline constexpr const char* kPageNames[kPageCount] = {"Photo", "Long exposure", "Detail", "Camera",
@@ -53,6 +55,9 @@ inline constexpr int kShutter[] = {0,     125,    250,    500,    1000,    2000,
                                    33333, 66667,  125000, 250000, 500000,  1000000, 2000000, 4000000, 8000000};
 inline constexpr int kSuper[] = {1, 2, 3, 4};
 inline constexpr int kBlur[] = {-1, 0, 25, 50, 75, 100};
+inline constexpr int kLook[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+static_assert(std::size(kLook) == kLookCount);
+inline constexpr int kStrength[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
 inline constexpr int kFps[] = {30, 60, 90, 120, 180, 240, 300, 360, 420, 480};
 inline constexpr int kPreroll[] = {0, 100, 200, 300, 400, 500, 750, 1000, 1500, 2000};
 inline constexpr int kSharpen[] = {0, 20, 40, 60, 80, 100, 125, 150, 175, 200};
@@ -73,12 +78,23 @@ inline constexpr SettingSpec kSettings[kSettingCount] = {
     {Setting::SuperRes, Page::Photo, "photo", "super_resolution", 1, 1, 4, steps::kSuper,
      Applies::NextPhoto, Shown::Times, "Super Resolution",
      "Photos larger than the screen. Larger sizes take longer."},
-    {Setting::Follow, Page::Photo, "photo", "follow_player", 0, 0, 1, steps::kOnOff,
+    {Setting::Follow, Page::Photo, "photo", "follow_player", 1, 0, 1, steps::kOnOff,
      Applies::NextPhoto, Shown::OnOff, "Follow Player",
      "In a long exposure the camera rides with you: you stay sharp, the world blurs."},
     {Setting::MotionBlur, Page::Photo, "photo", "motion_blur", -1, -1, 100, steps::kBlur,
      Applies::Now, Shown::MotionBlur, "Motion Blur in Shots",
      "The game's own motion blur in single photos."},
+    {Setting::HoldExposure, Page::Photo, "photo", "hold_exposure", 1, 0, 1, steps::kOnOff,
+     Applies::Now, Shown::OnOff, "Hold Exposure",
+     "Stops the game from brightening or darkening the scene by itself in photo mode."},
+    {Setting::HdrPhotos, Page::Photo, "photo", "hdr_photos", 1, 0, 1, steps::kOnOff,
+     Applies::NextPhoto, Shown::OnOff, "HDR Photos",
+     "While the game runs in HDR, an HDR copy (.jxr) is saved beside each PNG or JPG."},
+    {Setting::Look, Page::Photo, "photo", "look", 0, 0, kLookCount - 1, steps::kLook, Applies::Now,
+     Shown::Look, "Look",
+     "Film-style colours, seen live and in your photos. Make your own in PhotoStudioPlus-looks.ini."},
+    {Setting::LookStrength, Page::Photo, "photo", "look_strength", 100, 10, 100, steps::kStrength,
+     Applies::Now, Shown::Percent, "Look Strength", "How strongly the look colours the picture."},
 
     {Setting::ExposureFps, Page::LongExposure, "photo", "exposure_fps", 240, 30, 480, steps::kFps,
      Applies::NextPhoto, Shown::PerSecond, "Smoothness",
@@ -86,9 +102,12 @@ inline constexpr SettingSpec kSettings[kSettingCount] = {
     {Setting::ExposureFpsVehicle, Page::LongExposure, "photo", "exposure_fps_vehicle", 120, 30, 480,
      steps::kFps, Applies::NextPhoto, Shown::PerSecond, "Smoothness in a Vehicle",
      "The same while you are in a vehicle. The lower of the two is used."},
-    {Setting::Preroll, Page::LongExposure, "photo", "exposure_preroll_ms", 400, 0, 2000,
+    {Setting::RealTime, Page::LongExposure, "photo", "vehicle_real_time", 0, 0, 1, steps::kOnOff,
+     Applies::NextPhoto, Shown::OnOff, "Real Time in a Vehicle",
+     "The game runs at normal speed for exposures from 1/8 s. Natural hair, fewer frames."},
+    {Setting::Preroll, Page::LongExposure, "photo", "exposure_preroll_ms", 0, 0, 2000,
      steps::kPreroll, Applies::NextPhoto, Shown::Millis, "Settle Time",
-     "The world runs this long before the photo starts, so hair and cloth can settle."},
+     "Lets hair settle before the photo. Not used with frozen hair, except in real time."},
     {Setting::FreezeAllHair, Page::LongExposure, "photo", "freeze_all_hair", 1, 0, 1, steps::kOnOff,
      Applies::NextPhoto, Shown::OnOff, "Freeze Hair and Cloth",
      "Holds everyone's hair and cloth still during the exposure."},
@@ -98,12 +117,12 @@ inline constexpr SettingSpec kSettings[kSettingCount] = {
     {Setting::FreezePose, Page::LongExposure, "photo", "freeze_player_pose", 1, 0, 1, steps::kOnOff,
      Applies::NextPhoto, Shown::OnOff, "Freeze My Pose",
      "Keeps your character's body still during the exposure."},
-    {Setting::VehicleHair, Page::LongExposure, "photo", "vehicle_hair", 1, 0, 1, steps::kOnOff,
-     Applies::NextPhoto, Shown::OnOff, "Moving Hair in a Vehicle",
-     "Lets hair move with the vehicle instead of freezing it."},
+    {Setting::VehicleHairSync, Page::LongExposure, "photo", "vehicle_hair_sync", 1, 0, 1,
+     steps::kOnOff, Applies::NextPhoto, Shown::OnOff, "Hair Follows the Head",
+     "On: hair moves with the character in a long exposure. Off: it holds its shape."},
     {Setting::HoldControls, Page::LongExposure, "photo", "hold_vehicle_controls", 1, 0, 1,
      steps::kOnOff, Applies::NextPhoto, Shown::OnOff, "Hold Vehicle Controls",
-     "Keeps steering and throttle as they were while the exposure runs."},
+     "Keeps steering, throttle and gear as they were while the exposure runs."},
     {Setting::HairStep, Page::LongExposure, "photo", "hair_dt", 0, 0, 1, steps::kOnOff,
      Applies::NextPhoto, Shown::OnOff, "Hair Follows World Time",
      "Experimental. Only matters when Freeze Hair and Cloth is off."},
@@ -136,8 +155,14 @@ inline constexpr SettingSpec kSettings[kSettingCount] = {
      "Room the game sets aside for the world at startup. Automatic suits most setups."},
     {Setting::DebugLog, Page::System, "debug", "debug", 0, 0, 1, steps::kOnOff, Applies::Now,
      Shown::OnOff, "Detailed Log", "Writes more to vise.log, for finding bugs."},
+    {Setting::SuperDebug, Page::System, "debug", "super_debug", 0, 0, 1, steps::kOnOff, Applies::Now,
+     Shown::OnOff, "Super Debug",
+     "Records everything about each photo in a Super debug folder beside your photos."},
     {Setting::OverlayKey, Page::System, "overlay", "key", 0x22, 0, 0xFE, steps::kKeys, Applies::Now,
      Shown::Key, "Menu Key", "Keyboard key that opens this menu. On a controller: hold R3 + View."},
+    {Setting::HideNotice, Page::System, "overlay", "hide_vise_notice", 1, 0, 1, steps::kOnOff,
+     Applies::Now, Shown::OnOff, "Hide VISE Notice",
+     "Takes VISE's update notice off the screen 30 s after loading, so it stays out of photos."},
 };
 
 constexpr const SettingSpec& spec(Setting s) noexcept { return kSettings[static_cast<size_t>(s)]; }
@@ -178,7 +203,8 @@ inline std::optional<int> setting_parse(const SettingSpec& s, std::string_view t
         return std::nullopt;
     if (*n < s.min || *n > s.max) {
         // A format, super resolution or shutter time this version does not have: the default.
-        if (s.shown == Shown::Format || s.id == Setting::SuperRes || s.shown == Shown::Shutter)
+        if (s.shown == Shown::Format || s.id == Setting::SuperRes || s.shown == Shown::Shutter ||
+            s.shown == Shown::Look)
             return s.def;
         // Any other number switches a switch on, as it always has.
         if (s.shown == Shown::OnOff)
@@ -201,7 +227,8 @@ inline std::string setting_text(const SettingSpec& s, int value)
 inline int setting_step(const SettingSpec& s, int value, int dir) noexcept
 {
     const auto& st = s.steps;
-    const bool round = s.shown == Shown::OnOff || s.shown == Shown::Format || s.shown == Shown::Key;
+    const bool round = s.shown == Shown::OnOff || s.shown == Shown::Format || s.shown == Shown::Key ||
+                       s.shown == Shown::Look;
     if (dir > 0) {
         for (const int v : st)
             if (v > value)
@@ -271,6 +298,7 @@ inline std::string setting_words(const SettingSpec& s, int v)
             return "Automatic";
         std::snprintf(t, sizeof t, "%d%%", std::max(v, 100));
         break;
+    case Shown::Look: return look_name(v);
     case Shown::Key:
         for (const KeyName& k : kKeyNames)
             if (k.vk == v)

@@ -14,10 +14,14 @@
 #include "core/log.hpp"
 #include "core/restore.hpp"
 #include "core/settings.hpp"
+#include "core/trace.hpp"
 #include "game/camera.hpp"
 #include "game/photo_mode.hpp"
+#include "game/exposure.hpp"
 #include "game/fade.hpp"
 #include "game/lens_range.hpp"
+#include "game/look.hpp"
+#include "game/notice.hpp"
 #include "game/ped_probe.hpp"
 #include "game/pools.hpp"
 #include "game/follow.hpp"
@@ -27,6 +31,7 @@
 #include "game/sites.hpp"
 #include "game/tele_stream.hpp"
 #include "game/text_label.hpp"
+#include "game/unlock.hpp"
 #include "input/game_pad.hpp"
 #include "input/pad_mask.hpp"
 #include "studio/menu.hpp"
@@ -74,11 +79,17 @@ bool bind_game(const vise::Host& api) noexcept
     if (api.has_hooks()) {
         if (!game::photo_mode_install())
             PSP_WARN("photo mode detection unavailable (camera hook not placed)");
+        if (!game::unlock_install())
+            PSP_WARN("not every photo mode lock could be lifted; it may stay unavailable in cutscenes");
         if (!game::text_label_install_refresh())
             PSP_WARN("camera label: refresh hook not placed; the label shows its first words only");
         game::camera_noclip(true);
         if (!game::fade_install())
             PSP_WARN("close-up fade hook not placed; people still fade near the camera");
+        if (!game::exposure_install())
+            PSP_WARN("exposure hook not placed; the game keeps adapting the brightness in photo mode");
+        if (!game::look_install())
+            PSP_WARN("look hook not placed; the Look setting does nothing");
         game::pools_install();
         if (!game::tele_stream_install())
             PSP_WARN("streaming hook not placed; long lenses can fill the video memory");
@@ -117,10 +128,12 @@ void VISE_CALL studio_fiber(void*)
         }
         if (g_game_ready || bind_game(g_host)) {
             game::photo_mode_tick(g_host);
+            game::unlock_tick();
             game::ped_probe_tick(g_host);
             game::follow_tick(g_host);
             game::text_label_tick();
             game::lens_range_tick();
+            game::notice_tick(g_host);
             studio::menu_tick();
         }
         if (g_host.script_wait(0) != VISE_OK)
@@ -168,6 +181,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         core::hooks_remove_all();
         studio::overlay_stop();
         core::settings_stop();
+        core::trace_stop();
         core::log_bind(nullptr);
         core::hooks_bind(nullptr);
         g_host = vise::Host(nullptr);
@@ -189,11 +203,13 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     game::upscaler_uninstall();
     game::timeflow_uninstall();
     game::tele_stream_uninstall();
+    game::unlock_uninstall();
     game::camera_noclip(false);
     // VISE removes a plugin's hooks itself before calling shutdown.
     capture::grab_stop();
     core::settings_stop();
     PSP_INFO("%s shut down", studio::kName);
+    core::trace_stop();
     core::log_bind(nullptr);
     core::hooks_bind(nullptr);
     g_host = vise::Host(nullptr);

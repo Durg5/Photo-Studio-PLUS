@@ -57,8 +57,16 @@ int resolve_all(Resolved& out) noexcept
     out.main_clock = resolve_anchor(sites::kMainClock, failures);
     out.render_clock = resolve_anchor(sites::kRenderClock, failures);
     out.photo_state = resolve_anchor(sites::kPhotoState, failures);
+    out.mission_state = resolve_anchor(sites::kMissionState, failures);
+    out.feature_locks = resolve_anchor(sites::kFeatureLocks, failures);
+    out.context_on_groups = resolve_anchor(sites::kContextOnGroups, failures);
+    out.context_on = resolve_anchor(sites::kContextOn, failures);
+    out.context_calls_groups = resolve_anchor(sites::kContextCallsGroups, failures);
+    out.context_calls = resolve_anchor(sites::kContextCalls, failures);
+    out.cutscene = resolve_anchor(sites::kCutscene, failures);
+    out.photo_request = resolve_anchor(sites::kPhotoRequest, failures);
     g_resolved = out;
-    PSP_INFO("sites: %d failed of 18", failures);
+    PSP_INFO("sites: %d failed of 26", failures);
     return failures;
 }
 

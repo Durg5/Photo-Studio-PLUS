@@ -37,7 +37,7 @@ void log_window(const char* tag, uintptr_t ped) noexcept
     char hex[kWindowSize * 3 + 1] = {};
     for (size_t i = 0; i < kWindowSize; ++i)
         wsprintfA(hex + i * 3, "%02X ", bytes[i]);
-    PSP_INFO("%s: +%X.. %s (alpha +90 = %u)", tag, kWindowOffset, hex, bytes[0x10]);
+    PSP_DEBUG("%s: +%X.. %s (alpha +90 = %u)", tag, kWindowOffset, hex, bytes[0x10]);
 }
 
 } // namespace
@@ -66,7 +66,7 @@ void ped_probe_tick(const vise::Host& host) noexcept
     g_ped.store(ped, std::memory_order_release);
     const auto vt = core::read<uintptr_t>(ped);
     const uintptr_t base = core::image().base;
-    PSP_INFO("ped probe: player object 0x%llX vtable 0x%llX (rva 0x%llX), handle %016llX %016llX",
+    PSP_DEBUG("ped probe: player object 0x%llX vtable 0x%llX (rva 0x%llX), handle %016llX %016llX",
              static_cast<unsigned long long>(ped), static_cast<unsigned long long>(vt ? *vt : 0),
              static_cast<unsigned long long>(vt && *vt > base ? *vt - base : 0),
              static_cast<unsigned long long>(h.lo), static_cast<unsigned long long>(h.hi));
@@ -76,7 +76,7 @@ void ped_probe_tick(const vise::Host& host) noexcept
 void ped_probe_camera_frame() noexcept
 {
     const uintptr_t ped = g_ped.load(std::memory_order_acquire);
-    if (!ped)
+    if (!ped || !core::log_debug())
         return;
     static uint64_t last_ms = 0;
     const uint64_t now = GetTickCount64();

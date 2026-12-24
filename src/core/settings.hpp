@@ -22,4 +22,9 @@ inline bool setting_on(Setting s) noexcept { return setting(s) != 0; }
 // Any thread.
 void setting_set(Setting s, int value) noexcept;
 
+// One of the player's own looks (0 to 2), from PhotoStudioPlus-looks.ini beside the settings
+// file; that file is written with examples when it is missing and followed like the other.
+// Any thread. False while the look cannot be read without waiting: keep the last one.
+bool own_look(int own, Look& out) noexcept;
+
 } // namespace core

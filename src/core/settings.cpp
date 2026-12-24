@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -94,6 +95,41 @@ bool write_file(const std::wstring& path, const std::string& text)
     return false;
 }
 
+std::mutex g_looks_mutex;
+Look g_own_looks[kOwnLooks];
+
+std::wstring looks_path()
+{
+    std::wstring p = ini_path();
+    return p.size() > 4 ? p.substr(0, p.size() - 4) + L"-looks.ini" : std::wstring{};
+}
+
+void take_looks(const std::string& text)
+{
+    Look next[kOwnLooks];
+    for (int i = 0; i < kOwnLooks; ++i) {
+        const char* bad = nullptr;
+        next[i] = look_parse(text, i, &bad);
+        if (bad)
+            PSP_WARN("looks: '%s' of My Look %d is not one or three numbers; left neutral", bad, i + 1);
+    }
+    std::lock_guard lock(g_looks_mutex);
+    std::copy(std::begin(next), std::end(next), g_own_looks);
+}
+
+// Reads the looks file again once it has stopped changing.
+void follow_looks(const std::wstring& path, Stamp& seen, Stamp& last)
+{
+    const Stamp now = stamp_of(path);
+    std::string text;
+    if (now.exists && now.size && now == last && now != seen && read_file(path, text)) {
+        seen = now;
+        take_looks(text);
+        PSP_INFO("looks: your own looks were read again");
+    }
+    last = now;
+}
+
 // Takes the file's values, except those changed from a menu and not written yet.
 void take(const std::string& text, bool first)
 {
@@ -170,9 +206,9 @@ void update_file(const std::wstring& path, std::string text, Stamp& seen, const 
     PSP_INFO("settings: file updated from %s to %s; your settings were kept", from.c_str(), version);
 }
 
-void follow(std::wstring path, Stamp seen)
+void follow(std::wstring path, Stamp seen, std::wstring looks, Stamp looks_seen)
 {
-    Stamp last = seen;
+    Stamp last = seen, looks_last = looks_seen;
     bool told = false;
     for (;;) {
         bool stop = false, write = false;
@@ -202,6 +238,7 @@ void follow(std::wstring path, Stamp seen)
                 }
             }
             last = now;
+            follow_looks(looks, looks_seen, looks_last);
         } catch (...) {
             if (stop)
                 return;
@@ -230,9 +267,19 @@ void settings_start(const char* version) noexcept
             take(text, true);
             update_file(path, text, at, version);
         }
+        const std::wstring looks = looks_path();
+        Stamp looks_at = stamp_of(looks);
+        if (!looks.empty() && !looks_at.exists && GetLastError() == ERROR_FILE_NOT_FOUND &&
+            write_file(looks, kLooksFile))
+            looks_at = stamp_of(looks);
+        std::string looks_text;
+        if (looks_at.exists && read_file(looks, looks_text))
+            take_looks(looks_text);
+        else
+            looks_at = {};
         g_stop = false;
         if (!path.empty())
-            g_thread = std::thread(follow, path, ok ? at : Stamp{});
+            g_thread = std::thread(follow, path, ok ? at : Stamp{}, looks, looks_at);
     } catch (...) {
         PSP_WARN("settings: the file is not followed; changes need a restart");
     }
@@ -263,6 +310,16 @@ void setting_set(Setting s, int value) noexcept
         return;
     g_unsaved |= 1u << static_cast<size_t>(s);
     g_changed_at = GetTickCount64();
+}
+
+bool own_look(int own, Look& out) noexcept
+{
+    if (own < 0 || own >= kOwnLooks)
+        return false;
+    std::unique_lock lock(g_looks_mutex, std::try_to_lock);
+    if (lock)
+        out = g_own_looks[own];
+    return lock.owns_lock();
 }
 
 } // namespace core

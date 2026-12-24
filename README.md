@@ -11,7 +11,10 @@ game's own photo mode, inside the game's own menu.
 >   you can (you can't save during missions, so be careful there).
 > - **Made for a controller.** It was developed almost entirely with an Xbox-style
 >   controller. PlayStation controllers and keyboard/mouse work too, but are less tested.
-> - **No Photo Studio during cutscenes.**
+> - **Cutscenes are new.** Photo mode's camera and lens settings and the Studio camera now work
+>   in cutscenes. That is confirmed in two cutscenes so far, one of them fully locked down. A
+>   long exposure works in one too: the scene slows down to match the exposure you set. That is
+>   confirmed in one cutscene. Save first.
 > - **Forks over issues, please.** I have no idea what I'm doing on GitHub, and I relied
 >   heavily on Claude and other AI agents to build this. If you know what you're doing, the
 >   project would benefit a lot from you forking it and carrying development on. You are
@@ -21,13 +24,19 @@ game's own photo mode, inside the game's own menu.
 
 - **Shutter speeds from 1/8000 s to 8 s.** For a slow shutter the world keeps running for
   the exposure time and every frame is averaged into one picture: light trails, motion blur,
-  moving traffic. Works on foot and in vehicles. Shutters under 1 ms freeze the moment as a
+  moving traffic. Works in vehicles; on foot it is still buggy (see [Known issues](#known-issues)). Shutters under 1 ms freeze the moment as a
   still frame.
 - **Follow player.** During a long exposure the camera rides along with the player, so the
   player stays sharp while the scene streaks past. Afterwards the camera stays with the
   player.
 - **Super resolution.** Sub-pixel camera shifts are joined into a picture up to 4x the screen
   size.
+  Lights that change while the frames are taken no longer leave a fine grid, and sharpening
+  now undoes the known blur of the joining. For the most real detail, run the game at a
+  higher resolution (4K if your display has it) with 2x, rather than 1080p with 4x. New, not
+  yet confirmed in the game.
+- **Sharper stills at screen size.** With Super Resolution off, a still keeps its smooth edges
+  without the slight softness it had. New, not yet confirmed in the game.
 - **Studio camera and shot camera.** A free camera with photo-mode style controls, plus a
   camera you can lock in place and take the photo from. Photo mode's Aperture, Focus
   Distance and Depth of Field work on the Studio camera too.
@@ -37,6 +46,14 @@ game's own photo mode, inside the game's own menu.
   replaces photo mode's own Reset Camera, whose prompt now reads "Autofocus".
 - **PNG, JPG and DNG (RAW) output.** Each PNG and JPG records its settings and outcome
   (exposure, frames, super resolution, camera, and so on) inside the file.
+- **True brightness by itself.** Each photo measures what white is on your display at that
+  moment, so photos match the screen in SDR and HDR with nothing to set. New, not yet
+  confirmed in the game.
+- **HDR photos.** When the game runs in HDR, each PNG or JPG gets an HDR copy beside it
+  (.jxr, the format Windows uses for HDR screenshots). The PNG or JPG itself is fitted into
+  normal brightness without washing out the highlights. It switches by itself.
+- **Steady exposure.** The game no longer brightens or darkens the scene by itself while photo
+  mode is open, so the exposure slider keeps its effect.
 
 ## How it works
 
@@ -89,7 +106,7 @@ means keep the right stick pressed in while you press the other button. While R3
 | L3 (click the left stick, tap) | Autofocus: set Focus Distance to your character (in place of photo mode's Reset Camera) |
 | L3 + R3 (click both sticks, tap) | Switch between the game's camera and the Studio camera |
 | L3 + R3 (click both sticks, hold) | Lock the shot camera where you're looking; hold again to unlock |
-| Hold R3 + RB / LB | Change the output format (PNG, JPG, RAW + PNG) |
+| Hold R3 + RB / LB | Change the output format (all five, in the order of the Save as row) |
 | Photo mode's capture button | Take the photo |
 | Hold R3 + View, or Page Down on the keyboard | Open or close the settings menu |
 
@@ -115,6 +132,17 @@ holds the controller, keyboard and mouse: neither the camera nor photo mode's ow
 Close it to take the photo. The key can be changed: `key` under `[overlay]` in the settings
 file, or Menu Key on the menu's last page.
 
+#### Photo looks
+
+The **Look** row on the settings menu's first page gives the picture film-style colours, seen
+live and saved in your photos: Warm Film, Cool Film, Teal and Orange, Golden Hour, Neon Night,
+Vivid, Faded, Black and White, and Noir. **Look Strength** turns it down. Photo mode's own
+filters and sliders should still work on top, and the look ends when photo mode closes (new, not
+yet tested in game).
+
+My Look 1, 2 and 3 are yours: edit `plugins\PhotoStudioPlus-looks.ini` (written with examples
+at the first start) while the game runs, save it, and the picture follows within a second.
+
 #### PlayStation and keyboard names
 
 The keys are the usual defaults of a runner that maps the keyboard to controller buttons.
@@ -137,10 +165,11 @@ For example, a longer exposure is "hold R3 + d-pad right": hold C and press the 
 
 ### Known issues
 
+- **Long exposures on foot are buggy.** If your character is moving, the hair stays behind while
+  the body moves on, and it can end up over the face. It stays wrong for further photos until you
+  leave photo mode and open it again. No setting fixes this yet.
 - After an autofocus, photo mode's Focus Distance row still shows its old distance until you
   press left or right on it. The focus itself is right, and the row then carries on from it.
-- Hair that moves with the vehicle in a long exposure (`vehicle_hair`) has not been tested in
-  the game yet. If it looks wrong, turn off Moving Hair in a Vehicle in the settings menu.
 
 ### Extra settings
 
@@ -155,15 +184,22 @@ These have no row in photo mode's own menu:
 |---|---|---|---|
 | `exposure_fps` | `[photo]` | `240` | Frames per second of game time in a long exposure (30 to 480): higher gives smoother light trails but takes longer |
 | `exposure_fps_vehicle` | `[photo]` | `120` | The same while in a vehicle (the lower of the two is used) |
+| `vehicle_real_time` | `[photo]` | `0` | `1` = in a vehicle, exposures from 1/8 s run at the game's normal speed with its own hair and motion blur, and every frame shown is kept (untested in game) |
 | `focus_max_m` | `[studio]` | `1000` | Farthest distance on the Focus Distance slider, in metres (21 to 5000); `0` = photo mode's own slider, up to 20 m |
 | `aperture_min_x10` | `[studio]` | `10` | Lowest f-number on the Aperture slider, times ten (5 to 100, so `10` is f/1.0); `0` = photo mode's own |
-| `sr_sharpen` | `[photo]` | `60` | Sharpening of super resolution stills, in percent (0 = off); long exposures are not sharpened |
+| `hold_exposure` | `[photo]` | `1` | The game's automatic exposure stands still while photo mode is open (0 = the game adapts as usual) |
+| `hdr_photos` | `[photo]` | `1` | Saves an HDR copy (.jxr) beside each PNG or JPG while the game runs in HDR |
+| `look` | `[photo]` | `0` | The photo look by number: `0` = off, 1 to 9 = the built-in looks in the menu's order, 10 to 12 = your own |
+| `look_strength` | `[photo]` | `100` | How strongly the look colours the picture, in percent (10 to 100) |
+| `sr_sharpen` | `[photo]` | `60` | Sharpening of super resolution photos, in percent (0 = off); in a long exposure only the parts that stand still are sharpened |
 | `sr_fresh_frames` | `[photo]` | `0` | `1` renders every super resolution frame without the upscaler's history (faster, softer) |
 | `tele_zoom_limit` | `[streaming]` | `6` | How much a long lens may raise the detail the game loads (1 to 30). Lenses up to about 150 mm are unaffected; higher keeps very long lenses sharper but uses more video memory, and it drops by itself when video memory is nearly full or the game runs out of its own texture memory. `0` = no limit |
-| `exposure_preroll_ms` | `[photo]` | `400` | How long the world runs before a long exposure starts, so hair and cloth settle, in milliseconds (0 to 2000) |
+| `exposure_preroll_ms` | `[photo]` | `0` | How long the world runs before a long exposure starts, so hair and cloth settle, in milliseconds (0 to 2000). Only applies when `freeze_all_hair` is `0`; otherwise the photo starts at the moment you framed |
 | `world_pool_percent` | `[pools]` | `0` | Room the game sets aside for the world at startup, in percent of its own (100 to 500); `0` = automatic. Needs a game restart |
 | `key` | `[overlay]` | `PageDown` | Keyboard key of the settings menu, for example `F4`; `Off` = none |
+| `hide_vise_notice` | `[overlay]` | `1` | Takes VISE's update notice off the screen 30 seconds after loading, so it does not end up in photos. It is back at the next start |
 | `debug` | `[debug]` | `0` | `1` writes detailed diagnostics to `vise.log` (for bug hunting) |
+| `super_debug` | `[debug]` | `0` | `1` records everything about each photo in a `Super debug` folder beside your photos (for bug hunting; it costs speed and disk space, so leave it off otherwise) |
 
 ### Where photos go
 
@@ -179,7 +215,8 @@ Photo Studio PLUS is a VISE plugin, so VISE must be installed in your runner fir
    - if your runner's launcher has a **Mods > VISE** section, install VISE from there, or
    - download `VISE-Runner-Bundle-*-windows-x64.zip` from the
      [VISE releases](https://github.com/letilav0/VISE/releases/latest), extract it and run
-     its `Install-VISE.cmd`. Tested with VISE 0.8.
+     its `Install-VISE.cmd`. Tested with VISE 0.8 and 0.9.9;
+     the settings menu looks sharper from VISE 0.9 on.
 2. **Install Photo Studio PLUS.** Download the latest `PhotoStudioPlus-v*.zip` from this
    repository's releases, extract it, and double-click `Install-PhotoStudioPlus.cmd`. Paste
    your runner folder (the folder that holds the runner's `.exe`) when it asks. It checks

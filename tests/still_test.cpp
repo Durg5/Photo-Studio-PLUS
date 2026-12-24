@@ -41,6 +41,26 @@ int main()
     const std::vector<float> dark(StillPicture::kCols * StillPicture::kRows, 0.0f);
     CHECK(!black.add(dark, 0) && !black.add(dark, 500 * kMs));
 
+    // The first pictures after the release still show the framed moment.
+    for (const float noise : {0.0f, 0.02f, 0.10f}) {
+        capture::PictureMoved p;
+        const auto at = [&](int f, int shift) {
+            std::vector<float> c(StillPicture::kCols * StillPicture::kRows, 0.30f);
+            for (size_t i = 0; i < c.size(); ++i) {
+                const size_t x = i % StillPicture::kCols;
+                if (i / StillPicture::kCols < 14 && (x + shift) % 9 < 3)
+                    c[i] = 0.12f; // the wall going by behind the car
+                c[i] *= 1.0f + noise * ((i * 7 + f * 13) % 3 - 1.0f);
+            }
+            return c;
+        };
+        for (int f = 0; f < 3; ++f) p.held(at(f, 0));
+        for (int f = 3; f < 9; ++f) CHECK(!p.moved(at(f, 0)));
+        CHECK(p.moved(at(9, 2)) && p.moved(at(10, 4)));
+        CHECK(!p.moved({}));
+    }
+    CHECK(!capture::PictureMoved{}.moved(dark));
+
     std::printf(g_failed ? "%d checks failed\n" : "still: all checks passed\n", g_failed);
     return g_failed != 0;
 }

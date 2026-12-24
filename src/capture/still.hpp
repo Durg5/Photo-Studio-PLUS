@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace capture {
@@ -45,6 +46,41 @@ public:
 private:
     std::vector<float> ref_;
     int64_t ref_at_ = 0;
+};
+
+// Tells when the first picture in which the world moves is on the screen. A frame gets there a few
+// passes after the world made it, so an exposure that keeps frames from the first pass on counts
+// the framed moment several times, and it stands out as a sharp copy.
+class PictureMoved {
+public:
+    // Pictures from before the release: how much they differ by themselves.
+    void held(const std::vector<float>& cells)
+    {
+        if (ref_.size() == cells.size())
+            noise_ = std::max(noise_, differs(cells));
+        ref_ = cells;
+    }
+    bool moved(const std::vector<float>& cells) const
+    {
+        return ref_.size() == cells.size() && differs(cells) > 0.01f + 3.0f * noise_;
+    }
+
+private:
+    // Mean difference, relative to the brightness, of the tenth of the cells that differ most.
+    float differs(const std::vector<float>& cells) const
+    {
+        std::vector<float> d(cells.size());
+        for (size_t i = 0; i < d.size(); ++i)
+            d[i] = std::fabs(cells[i] - ref_[i]) / (0.02f + std::max(cells[i], ref_[i]));
+        const size_t n = std::max<size_t>(1, d.size() / 10);
+        std::nth_element(d.begin(), d.begin() + (n - 1), d.end(), std::greater<>());
+        float sum = 0.0f;
+        for (size_t i = 0; i < n; ++i)
+            sum += d[i];
+        return sum / static_cast<float>(n);
+    }
+    std::vector<float> ref_;
+    float noise_ = 0.0f;
 };
 
 } // namespace capture

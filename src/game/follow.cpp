@@ -37,10 +37,13 @@ std::atomic<bool> g_in_vehicle{false}; // the last resolved target was the playe
 // §4.1: 0x4EC2D10(vehicle id at +0x9C) holds throttle/brake/steering/handbrake/yaw).
 std::atomic<uintptr_t> g_player_ped{0};
 std::atomic<uintptr_t> g_vehicle_ctrl{0};
+std::atomic<uintptr_t> g_vehicle_gearbox{0};
 constexpr uint32_t kCtrlObjectRva = 0x04EC'2D10;
 constexpr std::array<uint8_t, 16> kCtrlObjectBytes = {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D,
                                                       0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1};
 using CtrlObjectFn = void*(uint32_t entity_id);
+// The same kind of lookup for the part with the gearbox state, which starts at +0x10 of it.
+constexpr uint32_t kGearboxPartRva = 0x0505'6860;
 
 bool read_packed(uintptr_t at, double out[3]) noexcept
 {
@@ -150,6 +153,7 @@ void follow_tick(const vise::Host& host) noexcept
     if (!target.valid()) {
         g_obj.store(0, std::memory_order_release);
         g_vehicle_ctrl.store(0, std::memory_order_release);
+        g_vehicle_gearbox.store(0, std::memory_order_release);
         return;
     }
     const auto obj = reinterpret_cast<uintptr_t>(fn(&target));
@@ -164,6 +168,12 @@ void follow_tick(const vise::Host& host) noexcept
             PSP_INFO("follow: vehicle control object 0x%llX (id %08X)",
                      static_cast<unsigned long long>(ctrl), id);
         g_vehicle_ctrl.store(ctrl, std::memory_order_release);
+        static const bool gearbox_ok = core::image_matches(kGearboxPartRva, kCtrlObjectBytes);
+        uintptr_t part = 0;
+        if (in_vehicle && obj && gearbox_ok && id)
+            part = reinterpret_cast<uintptr_t>(
+                reinterpret_cast<CtrlObjectFn*>(core::image().at(kGearboxPartRva))(id));
+        g_vehicle_gearbox.store(part ? part + 0x10 : 0, std::memory_order_release);
     }
     if (!obj) {
         g_obj.store(0, std::memory_order_release);
@@ -207,6 +217,13 @@ uintptr_t follow_vehicle_ctrl() noexcept
 {
     return g_in_vehicle.load(std::memory_order_acquire) ? g_vehicle_ctrl.load(std::memory_order_acquire)
                                                          : 0;
+}
+
+uintptr_t follow_vehicle_gearbox() noexcept
+{
+    return g_in_vehicle.load(std::memory_order_acquire)
+               ? g_vehicle_gearbox.load(std::memory_order_acquire)
+               : 0;
 }
 
 bool follow_in_vehicle() noexcept

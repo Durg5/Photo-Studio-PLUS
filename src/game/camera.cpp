@@ -6,8 +6,10 @@
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "core/settings.hpp"
+#include "core/trace.hpp"
 #include "game/follow.hpp"
 #include "game/lens_range.hpp"
+#include "game/look.hpp"
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
 #include "game/timeflow.hpp"
@@ -260,8 +262,17 @@ struct Follow {
     bool active = false;
     bool rotation = false;
     bool have_last = false;
+    // The target's pose while the shutter is open but the world is still held: the pose
+    // the camera was framed against. The first followed frame comes after one or more
+    // released passes (the first one ramps from the last running step, ~50 ms), so taking
+    // the start there left the camera metres behind a fast car (2026-12-23: the rear wing
+    // instead of the driver, then a close-up of the face).
+    bool armed = false;
+    FollowPose held;
     FollowPose start;
     FreeCam last; // the pose applied on the last followed frame
+    FollowPose last_target; // the target's pose on that frame
+    FreeCam* source = nullptr; // the camera that is followed with
 };
 Follow g_follow;
 
@@ -279,24 +290,81 @@ Vec3 carry(const FollowPose& a, const FollowPose& b, Vec3 v)
     return to_vec(b.right) * x + to_vec(b.fwd) * y + to_vec(b.up) * z;
 }
 
+// `fc` moved the way the target moved from `a` to `b`, as if bolted to it.
+FreeCam carry_camera(const FreeCam& fc, const FollowPose& a, const FollowPose& b, bool rotation)
+{
+    FreeCam out = fc;
+    if (rotation) {
+        out.pos = to_vec(b.pos) + carry(a, b, fc.pos - to_vec(a.pos));
+        out.right = carry(a, b, fc.right);
+        out.fwd = carry(a, b, fc.fwd);
+        out.up = carry(a, b, fc.up);
+    } else {
+        out.pos = fc.pos + (to_vec(b.pos) - to_vec(a.pos));
+    }
+    return out;
+}
+
+// The Studio camera, when another camera took the followed photo: it is the view to return
+// to, so it makes the same move (2026-12-23: a photo from the locked shot camera left the
+// Studio camera behind the boat). One too far from the target stays, as in follow_adjust.
+void carry_studio(const FreeCam& applied) noexcept
+{
+    if (&applied == &g_fc || !g_fc.placed)
+        return;
+    const Vec3 lever = g_fc.pos - to_vec(g_follow.start.pos);
+    const double dist = std::sqrt(dot(lever, lever));
+    if (dist > kFollowMaxDistance) {
+        PSP_INFO("follow: Studio camera is %.0f m from the target; left where it was", dist);
+        return;
+    }
+    g_fc = carry_camera(g_fc, g_follow.start, g_follow.last_target,
+                        g_follow.rotation && g_follow.last_target.rotation);
+    PSP_INFO("follow: Studio camera carried along too, now at (%.2f, %.2f, %.2f)", g_fc.pos.x,
+             g_fc.pos.y, g_fc.pos.z);
+}
+
 // After a followed exposure the camera stays with the player: the pose it had on the last
 // followed frame becomes the camera's own (user, 2026-12-16: "the camera should end up with
-// the player in the same position after a long exposure"). `src` is the pose being applied
-// (Studio camera, locked shot camera, or the game camera's held pose) and is updated.
+// the player in the same position after a long exposure"). It goes to the camera that took the
+// photo. The first frame after the exposure can already show another one: with a stall at the
+// end the photo was finished by then, the pose went to the Studio camera, and the shot camera
+// stayed 21 m back, where the next photo was taken from (2026-12-23 log).
+void follow_finish() noexcept
+{
+    if (following_now())
+        return;
+    if (g_follow.active && g_follow.have_last && !g_follow.distant && g_follow.source) {
+        FreeCam& own = *g_follow.source;
+        own.pos = g_follow.last.pos;
+        own.right = g_follow.last.right;
+        own.fwd = g_follow.last.fwd;
+        own.up = g_follow.last.up;
+        PSP_INFO("follow: exposure over; camera stays with the player at (%.2f, %.2f, %.2f)",
+                 own.pos.x, own.pos.y, own.pos.z);
+        carry_studio(own);
+    }
+    g_follow.active = false;
+    g_follow.have_last = false;
+    g_follow.source = nullptr;
+}
+
+// `src` is the pose being applied (Studio camera, locked shot camera, or the game camera's
+// held pose).
 FreeCam follow_adjust(FreeCam& src) noexcept
 {
     const FreeCam& fc = src;
     if (!following_now()) {
-        if (g_follow.active && g_follow.have_last && !g_follow.distant) {
-            src.pos = g_follow.last.pos;
-            src.right = g_follow.last.right;
-            src.fwd = g_follow.last.fwd;
-            src.up = g_follow.last.up;
-            PSP_INFO("follow: exposure over; camera stays with the player at (%.2f, %.2f, %.2f)",
-                     src.pos.x, src.pos.y, src.pos.z);
+        follow_finish();
+        if (capture::grab_follow() && capture::grab_shooting() && !timeflow_released()) {
+            FollowPose held;
+            if (follow_read(held)) {
+                g_follow.held = held;
+                g_follow.armed = true;
+            }
+        } else if (!capture::grab_shooting()) {
+            g_follow.armed = false;
         }
-        g_follow.active = false;
-        g_follow.have_last = false;
         return src;
     }
     FollowPose now;
@@ -304,11 +372,19 @@ FreeCam follow_adjust(FreeCam& src) noexcept
         return fc;
     if (!g_follow.active) {
         g_follow.active = true;
-        g_follow.start = now;
-        g_follow.rotation = now.rotation;
+        // Normally the held pose; without one (no frame between shutter and release) the
+        // pose now, as before.
+        const bool held = g_follow.armed && (g_follow.held.rotation || !now.rotation);
+        g_follow.start = held ? g_follow.held : now;
+        g_follow.armed = false;
+        g_follow.rotation = g_follow.start.rotation && now.rotation;
+        const double* s0 = g_follow.start.pos;
+        const double moved = std::sqrt((now.pos[0] - s0[0]) * (now.pos[0] - s0[0]) +
+                                       (now.pos[1] - s0[1]) * (now.pos[1] - s0[1]) +
+                                       (now.pos[2] - s0[2]) * (now.pos[2] - s0[2]));
         // A camera far from the target (a shot locked somewhere else) is not carried: a turn
         // of the car would swing it tens of metres.
-        const Vec3 lever = fc.pos - to_vec(now.pos);
+        const Vec3 lever = fc.pos - to_vec(g_follow.start.pos);
         const double dist = std::sqrt(dot(lever, lever));
         if (dist > kFollowMaxDistance) {
             g_follow.rotation = false;
@@ -317,25 +393,21 @@ FreeCam follow_adjust(FreeCam& src) noexcept
             return fc;
         }
         g_follow.distant = false;
-        PSP_INFO("follow: riding along (%s) from (%.2f, %.2f, %.2f)",
-                 now.rotation ? "position and turn" : "position only", now.pos[0], now.pos[1],
-                 now.pos[2]);
-        return fc;
+        PSP_INFO("follow: riding along (%s) from (%.2f, %.2f, %.2f), %s; target already "
+                 "moved %.2f m",
+                 g_follow.rotation ? "position and turn" : "position only", s0[0], s0[1], s0[2],
+                 held ? "framed pose" : "first released frame", moved);
+        // Fall through: this frame is already carried from the framed pose.
     }
     if (g_follow.distant)
         return fc;
-    FreeCam out = fc;
-    const FollowPose& s = g_follow.start;
-    if (g_follow.rotation && now.rotation) {
-        out.pos = to_vec(now.pos) + carry(s, now, fc.pos - to_vec(s.pos));
-        out.right = carry(s, now, fc.right);
-        out.fwd = carry(s, now, fc.fwd);
-        out.up = carry(s, now, fc.up);
-    } else {
-        out.pos = fc.pos + (to_vec(now.pos) - to_vec(s.pos));
-    }
+    // A frame that cannot read the turn is carried by position only.
+    const FreeCam out =
+        carry_camera(fc, g_follow.start, now, g_follow.rotation && now.rotation);
     g_follow.last = out;
+    g_follow.last_target = now;
     g_follow.have_last = true;
+    g_follow.source = &src; // all of them live as long as the plugin
     return out;
 }
 
@@ -415,7 +487,9 @@ bool set_studio(bool on, uintptr_t cam_obj) noexcept
 // base camera layout (pose +0x20..+0x50, FOV +0x70), so its +0xC0 should be the same field;
 // the value is checked to be a strength before anything is written, and the session's first
 // frame logs it. -1 = the game's own value (nothing written). During a long exposure the
-// strength is 0, so each averaged frame stays sharp and the average does the blurring.
+// strength is 0, so each averaged frame stays sharp and the average does the blurring. In a
+// real-time exposure the frames are far apart, so there the game's blur is on in full to
+// fill the gaps between them.
 constexpr uint32_t kMotionBlur = 0xC0;
 float g_mb_game = 0.0f;  // the game's value before our first write this session
 bool g_mb_wrote = false;
@@ -435,7 +509,12 @@ void motion_blur_frame(uintptr_t cam_obj, bool fresh) noexcept
         return; // not a strength: leave the field alone
     const int want = core::setting(core::Setting::MotionBlur);
     float target = 0.0f;
-    if (want < 0) {
+    if (capture::grab_shooting() && timeflow_real_time()) {
+        if (!g_mb_wrote)
+            g_mb_game = cur;
+        target = 100.0f;
+        g_mb_wrote = true;
+    } else if (want < 0) {
         if (!g_mb_wrote)
             return;
         target = g_mb_game; // back to the game's own value once
@@ -451,7 +530,7 @@ void motion_blur_frame(uintptr_t cam_obj, bool fresh) noexcept
         core::guarded_store(cam_obj + kMotionBlur, &target, sizeof target);
 }
 
-// --- Depth of field probe (Hermes 02 Â§2) -----------------------------------------------
+// --- Depth of field probe ----------------------------------------------------------------
 // Aperture and focus reach the camera through two natives: _SET_CAM_FOCUS_DISTANCE writes
 // +0x34C (and +0x350 = 1.0), _SET_CUSTOM_CAM_DOF_PARAMS keeps a 0x70-byte object at +0x280.
 // What the fields mean is not mapped yet, so this logs them every time they change, with the
@@ -466,7 +545,7 @@ void dof_probe(uintptr_t cam_obj, bool fresh) noexcept
 {
     if (fresh)
         g_dof_lines = 0;
-    if (g_dof_lines >= 400)
+    if (!core::log_debug() || g_dof_lines >= 400)
         return;
     uint8_t now[sizeof g_dof_last] = {};
     uintptr_t obj = 0;
@@ -515,7 +594,7 @@ void pose_copy_scan(uintptr_t cam_obj, const FreeCam& game, bool fresh) noexcept
 {
     if (fresh)
         g_scan_count = 0;
-    if (!g_fc.on || g_scan_count >= 8)
+    if (!core::log_debug() || !g_fc.on || g_scan_count >= 8)
         return;
     const ULONGLONG now = GetTickCount64();
     if (now - g_scan_at < 2000)
@@ -716,6 +795,7 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
         g_fc.placed = false;
         g_fc.last = {};
         g_shot.locked = false;
+        g_follow = {};
         g_combo_since = 0;
         // One line per session to check the pose decoding against the scene.
         if (capture(cam_obj))
@@ -724,6 +804,8 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
                      g_fc.pos.x, g_fc.pos.y, g_fc.pos.z, g_fc.fwd.x, g_fc.fwd.y, g_fc.fwd.z,
                      g_fc.up.x, g_fc.up.y, g_fc.up.z, g_fc.fov, g_fc.handed);
     }
+    // Before the pad is read, so a camera placed in this frame is not moved back.
+    follow_finish();
     g_applied_now = false;
     g_camera_frames.fetch_add(1, std::memory_order_release);
     g_last_frame_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -738,6 +820,8 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     g_studio_view.store(g_fc.on, std::memory_order_relaxed);
     const double dt = frame_dt();
     input::Pad pad = input::pad_poll();
+    if (pad.pressed)
+        PSP_TRACE("buttons: pressed %04X, held %04X", pad.pressed, pad.held);
     // Photo mode's menu rows: which one is selected, its left/right presses, its value text.
     // Runs first so the row can add the inputs it owns to this frame's mask.
     // The settings overlay first: what it uses, nothing after it sees.
@@ -865,12 +949,13 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     }
     shooting_from_shot = false;
 
-    // Hold R3 + RB/LB: photo format PNG -> RAW -> RAW+PNG (either camera).
+    // Hold R3 + RB/LB: next or previous photo format (either camera).
     if ((pad.held & XINPUT_GAMEPAD_RIGHT_THUMB) &&
         (pad.pressed & (XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_LEFT_SHOULDER))) {
-        const int dir = (pad.pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1 : 2;
+        constexpr int kFormats = static_cast<int>(capture::kFormatCount);
+        const int dir = (pad.pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1 : kFormats - 1;
         const auto next = static_cast<capture::OutputFormat>(
-            (static_cast<int>(capture::grab_format()) + dir) % 3);
+            (static_cast<int>(capture::grab_format()) + dir) % kFormats);
         capture::grab_set_format(next);
         PSP_INFO("format: %s", capture::grab_format_name(next));
     }
@@ -915,6 +1000,73 @@ void camera_frame(uintptr_t cam_obj, bool fresh) noexcept
     if (!combo)
         step(pad, dt);
     apply(cam_obj, g_fc);
+}
+
+void camera_trace(uintptr_t cam_obj, bool fresh) noexcept
+{
+    if (!core::trace_on())
+        return;
+    if (fresh)
+        core::trace_forget("menu "); // photo mode starts with its own settings again
+    static bool s_was_shooting = false;
+    static unsigned s_frame = 0;
+    static ULONGLONG s_slow = 0;
+    const bool shooting = capture::grab_shooting();
+    const bool first = shooting && !s_was_shooting;
+    s_was_shooting = shooting;
+    s_frame = first ? 1 : s_frame + 1;
+    const ULONGLONG now = GetTickCount64();
+    if (!shooting && !fresh && now - s_slow < 100)
+        return;
+    s_slow = now;
+
+    FreeCam c = g_fc;
+    if (!read_pose(cam_obj, c))
+        return;
+    char text[320];
+    std::snprintf(text, sizeof text,
+                  "pos %.4f %.4f %.4f fwd %.5f %.5f %.5f up %.5f %.5f %.5f fov %.3f view %d%s",
+                  c.pos.x, c.pos.y, c.pos.z, c.fwd.x, c.fwd.y, c.fwd.z, c.up.x, c.up.y, c.up.z, c.fov,
+                  static_cast<int>(camera_view()), g_shot.locked ? " shot locked" : "");
+    core::trace_quiet("camera", "%s", text);
+    FollowPose t{};
+    const bool have = follow_read(t);
+    if (have)
+        core::trace_quiet("player", "pos %.4f %.4f %.4f, %s", t.pos[0], t.pos[1], t.pos[2],
+                          follow_in_vehicle() ? "in a vehicle" : "on foot");
+    if (shooting)
+        PSP_TRACE("camera frame %u: %s; sub-pixel %.3f %.3f; player %.4f %.4f %.4f; pass %u", s_frame,
+                  text, g_jitter_px_x.load(std::memory_order_relaxed),
+                  g_jitter_px_y.load(std::memory_order_relaxed), have ? t.pos[0] : 0.0,
+                  have ? t.pos[1] : 0.0, have ? t.pos[2] : 0.0, timeflow_passes());
+
+    float focus = 0, seen = 0;
+    const uintptr_t obj = photo_state();
+    if (obj && core::guarded_copy(&focus, obj + game::sites::state::kFocusMetres, sizeof focus) &&
+        core::guarded_copy(&seen, cam_obj + kFocusSrc, sizeof seen))
+        core::trace_quiet("focus", "photo mode %.3f m, camera %.3f m", focus, seen);
+    if (!first)
+        return;
+    // Once per photo: photo mode's whole settings object, so any two photos can be compared.
+    if (obj) {
+        constexpr uint32_t kFrom = 0x80, kTo = 0x480, kRow = 8;
+        for (uint32_t at = kFrom; at < kTo; at += kRow * 4) {
+            uint32_t v[kRow] = {};
+            if (!core::guarded_copy(v, obj + at, sizeof v))
+                break;
+            int n = std::snprintf(text, sizeof text, "photo state +%03X:", at);
+            for (const uint32_t bits : v) {
+                float f = 0;
+                std::memcpy(&f, &bits, sizeof f);
+                const float a = std::fabs(f);
+                n += bits == 0 || (a > 1e-6f && a < 1e7f)
+                         ? std::snprintf(text + n, sizeof text - n, " %.6g", f)
+                         : std::snprintf(text + n, sizeof text - n, " x%08X", bits);
+            }
+            core::trace("%s", text);
+        }
+    }
+    look_trace();
 }
 
 void camera_jitter_px(float x, float y, float view_height) noexcept
@@ -1047,7 +1199,7 @@ int camera_motion_blur() noexcept
 
 
 // --- Driving the update's inputs ----------------------------------------------------------
-// camPhoto::vf32 (0x03222D50, decompile) builds the pose it writes at +0x20..+0x50 from:
+// The photo camera's pose update (0x03222D50) builds the pose it writes at +0x20..+0x50 from:
 //   +0x3B50  position, packed like +0x50 (the plain path)
 //   +0x35B0  position as world floats (the collision path, pulled back along +0x2F40)
 //   +0x5980  the axis it writes to +0x40 (normalised)
@@ -1070,8 +1222,26 @@ struct SourceSave {
 };
 #pragma warning(pop)
 SourceSave g_src_save;
-void camera_pre_update(uintptr_t cam_obj) noexcept
+void camera_pre_update(uintptr_t cam_obj, bool fresh) noexcept
 {
+    // Photo mode was closed with our pose as the view and is open again: that pose and the
+    // inputs saved with it belong to the last session's camera. Writing them into the new one
+    // opened photo mode wherever the Studio camera had been left, a wrong room in a cutscene.
+    if (fresh) {
+        const bool ours = g_applied_now;
+        g_applied_now = false;
+        // After a long hitch it is still the same camera, holding what was written last: then
+        // the saved inputs do go back.
+        const auto p = core::read<PackedPos>(cam_obj + src::kPacked);
+        const bool same = p && ours &&
+            std::fabs(p->cell_x * static_cast<double>(cam::kCellSize) + p->rem_x - g_applied.pos.x) < 0.01 &&
+            std::fabs(p->cell_y * static_cast<double>(cam::kCellSize) + p->rem_y - g_applied.pos.y) < 0.01 &&
+            std::fabs(p->z - g_applied.pos.z) < 0.01;
+        if (g_src_save.have && !same) {
+            g_src_save.have = false;
+            PSP_INFO("camera: the last session's Studio pose dropped");
+        }
+    }
     // Our pose was the view on the last camera frame. Switched off, the saved inputs go back.
     const bool drive = g_applied_now && core::setting_on(core::Setting::DriveSource);
     if (!drive) {

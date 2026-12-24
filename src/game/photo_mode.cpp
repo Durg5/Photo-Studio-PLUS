@@ -15,6 +15,7 @@
 #include "game/resolve.hpp"
 #include "game/sites.hpp"
 #include "game/tele_stream.hpp"
+#include "game/unlock.hpp"
 
 #include <windows.h>
 
@@ -52,17 +53,30 @@ void log_gate_line(const char* tag) noexcept;
 // Global pointer to the tree node pool object (05e: g_1498CC210).
 constexpr uint32_t kTreePoolRva = 0x098C'C210;
 
+// A world stall during a long exposure (in car: up to ~1 s before the rescue) also pauses the
+// camera's update; that is not a new photo-mode session. Treating it as one (2026-12-16
+// 22:35) reset the studio/follow camera mid-exposure, and the picture switched to the default
+// photo camera halfway through.
+bool camera_is_fresh(uint64_t seen, uint64_t now) noexcept
+{
+    return seen == 0 || (now - seen > kCameraGoneMs && !timeflow_released());
+}
+
 // Runs on the game thread that updates the camera. Game script ticks (and so our fiber)
 // stop while photo mode holds the world, so this detour is the only code of ours that
 // runs during photo mode. Reads memory and logs (the host log is mutex-guarded); it never
 // calls natives.
 float cam_update_detour(void* self)
 {
+    bool fresh = false;
     const auto obj = reinterpret_cast<uintptr_t>(self);
     {
         const auto pre_vt = core::read<uintptr_t>(obj);
-        if (pre_vt && *pre_vt == g_cam_vtable)
-            camera_pre_update(obj);
+        if (pre_vt && *pre_vt == g_cam_vtable) {
+            const uint64_t seen = g_cam_seen_ms.load(std::memory_order_acquire);
+            fresh = camera_is_fresh(seen, GetTickCount64());
+            camera_pre_update(obj, fresh);
+        }
     }
     const float result = g_cam_update_orig(self);
     g_cam_calls.fetch_add(1, std::memory_order_relaxed);
@@ -72,19 +86,17 @@ float cam_update_detour(void* self)
     if (vt && *vt == g_cam_vtable) {
         g_cam_matched.fetch_add(1, std::memory_order_relaxed);
         const uint64_t now = GetTickCount64();
-        const uint64_t prev = g_cam_seen_ms.exchange(now, std::memory_order_acq_rel);
+        g_cam_seen_ms.store(now, std::memory_order_release);
         g_cam.store(obj, std::memory_order_release);
         static uint64_t last_gate_log = 0;
-        // A world stall during a long exposure (in car: up to ~1 s before the rescue) also
-        // pauses this update; that is not a new photo-mode session. Treating it as one
-        // (2026-12-16 22:35) reset the studio/follow camera mid-exposure, and the picture
-        // switched to the default photo camera halfway through.
-        const bool fresh = prev == 0 || (now - prev > kCameraGoneMs && !timeflow_released());
+        // Decided once, before the update: both halves must agree on what is a new session.
         if (fresh) {
             PSP_INFO("photo camera running (camera 0x%llX, thread %lu, photo mode script %s)",
                      static_cast<unsigned long long>(obj), GetCurrentThreadId(),
                      find_photo_mode_script() ? "present" : "absent");
-            log_gate_line("gate at open");
+            if (core::log_debug())
+                log_gate_line("gate at open");
+            unlock_report("unlock at open");
             last_gate_log = now;
             // 05f: the photo camera's 16-byte block at +0x6F50 holds the near plane among
             // its four floats; +0x6F14 is a scalar next to it, +0x6F70 the collision byte.
@@ -104,6 +116,7 @@ float cam_update_detour(void* self)
             studio::menu_report();
         }
         camera_frame(obj, fresh);
+        camera_trace(obj, fresh);
         fade_camera_frame(fresh);
         // Near clip plane (f32 after the FOV; the update writes 0.05 m every frame). A
         // closer plane lets either camera get right up to a face before it cuts in.
@@ -126,10 +139,12 @@ int read_byte(uintptr_t a) noexcept
     return v ? *v : -1;
 }
 
-// Diagnostic pass, every frame: logs the gate bytes whenever any of them changes, the
+// Diagnostic pass, every frame while log_debug(): logs the gate bytes whenever any of them changes, the
 // detector's inputs whenever they change, and a heartbeat every 10 s.
 void diagnose(uint64_t now, bool camera_live, bool script_seen) noexcept
 {
+    if (!core::log_debug())
+        return;
     const Resolved& r = resolved();
     const int gate[6] = {read_byte(r.held_latch),  read_byte(r.pause_mirror),
                          read_byte(r.pause_bits),  read_byte(r.pause_flag),

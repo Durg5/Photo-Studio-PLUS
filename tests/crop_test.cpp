@@ -26,6 +26,12 @@ int main()
     const capture::Rect reported{0, 0, 2194, 1234};
     CHECK(client_crop(uhd, reported, 3840, 2160).kind == Kind::Refused);
 
+    // The same window measured right but for rounding: 2194 x 1234 at 175 % is 3839.5 x 2159.5.
+    for (long f : {1, 2, 4}) {
+        CHECK(client_crop(uhd, {0, 0, 3839, 2159}, 3840 * f, 2160 * f).kind == Kind::Whole);
+        CHECK(client_crop({3840, 0, 7680, 2160}, {3839, 0, 7679, 2160}, 3840 * f, 2160 * f).kind == Kind::Whole);
+    }
+
     // On a second display, where a scaled origin moves as well.
     CHECK(client_crop({3840, 0, 7680, 2160}, {2194, 0, 4388, 1234}, 3840, 2160).kind == Kind::Refused);
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(PhotoStudioPlus
-    VERSION 0.4.6
+    VERSION 0.4.49
     DESCRIPTION "Photo Studio PLUS - VISE plugin"
     LANGUAGES CXX)
 
@@ -37,10 +37,14 @@ add_library(photo_studio_plus MODULE
     src/core/memory.cpp
     src/core/restore.cpp
     src/core/settings.cpp
+    src/core/trace.cpp
     src/game/camera.cpp
     src/game/photo_mode.cpp
+    src/game/exposure.cpp
     src/game/fade.cpp
     src/game/lens_range.cpp
+    src/game/look.cpp
+    src/game/notice.cpp
     src/game/ped_probe.cpp
     src/game/pools.cpp
     src/input/game_pad.cpp
@@ -50,6 +54,7 @@ add_library(photo_studio_plus MODULE
     src/game/resolve.cpp
     src/game/tele_stream.cpp
     src/game/timeflow.cpp
+    src/game/unlock.cpp
     src/game/upscaler.cpp
     src/game/follow.cpp
     src/game/text_label.cpp

@@ -3,16 +3,19 @@
 // The game's image only exists, finished, in the runner's swapchain; capturing the
 // window gets exactly that without hooking anyone's Present. Frames are taken as
 // 16-bit float (scRGB) so HDR output is captured faithfully, then tone mapped to
-// 8-bit sRGB and written as PNG with WIC.
+// 8-bit sRGB and written as PNG or JPG with WIC. When the game runs in HDR, the picture is
+// also written as it was, in 16-bit float, as JPEG XR.
 
 #include "capture/grab.hpp"
 #include "capture/crop.hpp"
 #include "capture/dng.hpp"
 #include "capture/still.hpp"
 #include "capture/super.hpp"
+#include "capture/tone.hpp"
 
 #include "core/log.hpp"
 #include "core/settings.hpp"
+#include "core/trace.hpp"
 #include "game/camera.hpp"
 #include "game/follow.hpp"
 #include "game/text_label.hpp"
@@ -26,6 +29,7 @@
 #include <dwmapi.h>
 
 #include <d3d11.h>
+#include <DirectXPackedVector.h>
 #include <dxgi1_2.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -44,6 +48,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -203,18 +208,24 @@ float half_to_float(uint16_t h) noexcept
     return f;
 }
 
-// Linear (SDR white = 1) to an sRGB byte, with a soft shoulder above 0.8 so
-// HDR highlights roll off instead of clipping hard.
-uint8_t to_srgb8(float x) noexcept
+// Linear (SDR white = 1) to an sRGB byte.
+uint8_t srgb8(float x) noexcept
 {
     if (!(x > 0.0f))
         return 0;
-    constexpr float knee = 0.8f;
-    if (x > knee)
-        x = knee + (1.0f - knee) * (1.0f - std::exp(-(x - knee) / (1.0f - knee)));
     const float s = x <= 0.0031308f ? 12.92f * x : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
     const float v = s * 255.0f + 0.5f;
     return static_cast<uint8_t>(v >= 255.0f ? 255.0f : v);
+}
+
+// The same with a soft shoulder above 0.8 so
+// HDR highlights roll off instead of clipping hard.
+uint8_t to_srgb8(float x) noexcept
+{
+    constexpr float knee = 0.8f;
+    if (x > knee)
+        x = knee + (1.0f - knee) * (1.0f - std::exp(-(x - knee) / (1.0f - knee)));
+    return srgb8(x);
 }
 
 // --- where photos go ---------------------------------------------------------
@@ -236,7 +247,7 @@ bool is_dir(const std::wstring& p) noexcept
 // beside them. Its data directory comes from its data-directory variable when set, else a "data" folder beside
 // the running executable when one exists (a portable install), else
 // the per-user data folder under %LOCALAPPDATA%. If none of that works, Pictures\Photo Studio PLUS.
-std::wstring photo_dir() noexcept
+std::wstring data_dir() noexcept
 {
     std::wstring data = env_dir(L"LARP_DATA_DIR");
     if (data.empty()) {
@@ -254,6 +265,12 @@ std::wstring photo_dir() noexcept
         if (!local.empty())
             data = local + L"\\larp\\data";
     }
+    return data;
+}
+
+std::wstring photo_dir() noexcept
+{
+    const std::wstring data = data_dir();
     if (!data.empty()) {
         const std::wstring dir = data + L"\\screenshots";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
@@ -272,6 +289,59 @@ std::wstring photo_dir() noexcept
     return dir;
 }
 
+// The runner's own HDR switch, from the settings.ini it keeps in its data directory (one
+// folder per game copy; the one saved last is the one in use). It is applied when the game
+// starts, so it is read once, then.
+std::optional<bool> read_game_hdr() noexcept
+{
+    const std::wstring data = data_dir();
+    if (data.empty())
+        return std::nullopt;
+    std::wstring best;
+    ULONGLONG newest = 0;
+    const auto look = [&](const std::wstring& path) {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) ||
+            (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return;
+        const ULONGLONG t = (static_cast<ULONGLONG>(a.ftLastWriteTime.dwHighDateTime) << 32) |
+                            a.ftLastWriteTime.dwLowDateTime;
+        if (best.empty() || t > newest) {
+            best = path;
+            newest = t;
+        }
+    };
+    look(data + L"\\settings.ini");
+    WIN32_FIND_DATAW f{};
+    const HANDLE find = FindFirstFileW((data + L"\\*").c_str(), &f);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if ((f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && f.cFileName[0] != L'.')
+                look(data + L"\\" + f.cFileName + L"\\settings.ini");
+        } while (FindNextFileW(find, &f));
+        FindClose(find);
+    }
+    if (best.empty())
+        return std::nullopt;
+    const HANDLE file = CreateFileW(best.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return std::nullopt;
+    std::string text(256 * 1024, '\0');
+    DWORD got = 0;
+    const bool ok = ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &got, nullptr);
+    CloseHandle(file);
+    text.resize(ok ? got : 0);
+    return hdr_switch(core::ini_decode(text));
+}
+std::optional<bool> g_game_hdr;
+
+const char* game_hdr_words() noexcept
+{
+    return !g_game_hdr ? "unknown" : *g_game_hdr ? "on" : "off";
+}
+
 // --- shot settings in the file ------------------------------------------------
 
 // The settings and outcome of the photo being written, one "key: value" per line. Set by
@@ -288,16 +358,22 @@ void put_text(IWICMetadataQueryWriter* q, const wchar_t* name, const std::string
     q->SetMetadataByName(name, &v);
 }
 
-void write_meta(IWICBitmapFrameEncode* frame, bool png) noexcept
+enum class MetaIn { Png, Jpg, Jxr };
+
+void write_meta(IWICBitmapFrameEncode* frame, MetaIn in) noexcept
 {
     winrt::com_ptr<IWICMetadataQueryWriter> q;
     if (FAILED(frame->GetMetadataQueryWriter(q.put())) || !q)
         return;
     const std::string software = std::string(studio::kName) + " " + studio::kVersion;
-    if (png) {
+    if (in == MetaIn::Png) {
         put_text(q.get(), L"/tEXt/{str=Software}", software);
         if (!g_meta.empty())
             put_text(q.get(), L"/tEXt/{str=Description}", g_meta);
+    } else if (in == MetaIn::Jxr) {
+        put_text(q.get(), L"/ifd/{ushort=305}", software);
+        if (!g_meta.empty())
+            put_text(q.get(), L"/ifd/{ushort=270}", g_meta);
     } else {
         put_text(q.get(), L"/app1/ifd/{ushort=305}", software);
         if (!g_meta.empty())
@@ -343,7 +419,7 @@ bool write_png(const std::wstring& path, UINT w, UINT h, const std::vector<uint8
         return false;
     if (fmt != GUID_WICPixelFormat32bppBGRA)
         return false;
-    write_meta(frame.get(), true);
+    write_meta(frame.get(), MetaIn::Png);
     if (FAILED(frame->WritePixels(h, w * 4, static_cast<UINT>(bgra.size()),
                                   const_cast<BYTE*>(bgra.data()))) ||
         FAILED(frame->Commit()) || FAILED(enc->Commit()))
@@ -353,20 +429,45 @@ bool write_png(const std::wstring& path, UINT w, UINT h, const std::vector<uint8
 
 // Encodes the accumulated sum (already linear) as BGRA. Used for the final image and for
 // the partial dump a long capture leaves behind if it dies.
+// `fit` brings an HDR picture into SDR first; `exact` writes an SDR picture as it was shown.
 bool encode_bgra(const std::vector<float>& sum, int n, UINT w, UINT h, float white,
-                 std::vector<uint8_t>& bgra) noexcept
+                 std::vector<uint8_t>& bgra, const HdrToSdr* fit = nullptr, bool exact = false) noexcept
 {
     if (n <= 0 || sum.size() != static_cast<size_t>(w) * h * 3)
         return false;
     bgra.resize(static_cast<size_t>(w) * h * 4);
     const float scale = 1.0f / (white * static_cast<float>(n));
+    if (fit) {
+        for (size_t i = 0, px = static_cast<size_t>(w) * h; i < px; ++i) {
+            const float r = sum[i * 3 + 0] * scale, g = sum[i * 3 + 1] * scale,
+                        b = sum[i * 3 + 2] * scale;
+            const float k = fit->gain(std::max({r, g, b}));
+            bgra[i * 4 + 0] = srgb8(b * k);
+            bgra[i * 4 + 1] = srgb8(g * k);
+            bgra[i * 4 + 2] = srgb8(r * k);
+            bgra[i * 4 + 3] = 255;
+        }
+        return true;
+    }
     for (size_t i = 0, px = static_cast<size_t>(w) * h; i < px; ++i) {
-        bgra[i * 4 + 0] = to_srgb8(sum[i * 3 + 2] * scale);
-        bgra[i * 4 + 1] = to_srgb8(sum[i * 3 + 1] * scale);
-        bgra[i * 4 + 2] = to_srgb8(sum[i * 3 + 0] * scale);
+        for (int c = 0; c < 3; ++c) {
+            const float v = sum[i * 3 + 2 - c] * scale;
+            bgra[i * 4 + c] = exact ? srgb8(v) : to_srgb8(v);
+        }
         bgra[i * 4 + 3] = 255;
     }
     return true;
+}
+
+// The partial images of the photo being taken (capture thread only), removed once it is saved.
+std::vector<std::wstring> g_partials;
+
+void drop_partials() noexcept
+{
+    for (const std::wstring& path : g_partials)
+        if (!DeleteFileW(path.c_str()))
+            PSP_WARN("photo: could not remove a partial image (error %lu)", GetLastError());
+    g_partials.clear();
 }
 
 void write_partial(const std::vector<float>& sum, int n, UINT w, UINT h, float white,
@@ -378,8 +479,13 @@ void write_partial(const std::vector<float>& sum, int n, UINT w, UINT h, float w
     const std::wstring path = photo_path(suffix);
     if (path.empty() || !write_png(path, w, h, bgra))
         PSP_WARN("photo: could not write the partial image");
-    else
+    else {
         PSP_INFO("photo: partial image written after %d samples", n);
+        try {
+            g_partials.push_back(path);
+        } catch (...) { // then it stays
+        }
+    }
 }
 
 // --- JPG -------------------------------------------------------------------
@@ -417,7 +523,7 @@ bool write_jpg(const std::wstring& path, UINT w, UINT h, const std::vector<uint8
         return false;
     if (FAILED(frame->SetSize(w, h)))
         return false;
-    write_meta(frame.get(), false);
+    write_meta(frame.get(), MetaIn::Jpg);
     // 24bpp BGR: the encoder wants the pixels without the alpha byte.
     std::vector<uint8_t> bgr(static_cast<size_t>(w) * h * 3);
     for (size_t i = 0, px = static_cast<size_t>(w) * h; i < px; ++i) {
@@ -429,6 +535,64 @@ bool write_jpg(const std::wstring& path, UINT w, UINT h, const std::vector<uint8
         FAILED(frame->Commit()) || FAILED(enc->Commit()))
         return false;
     return true;
+}
+
+// --- HDR --------------------------------------------------------------------
+
+// The picture as captured: linear, 1.0 = 80 nits, 16-bit float, as JPEG XR. Windows' own HDR
+// screenshots are the same kind of file, so Photos shows it in HDR.
+bool write_jxr(const std::wstring& path, UINT w, UINT h, const std::vector<float>& sum, int n) noexcept
+{
+    if (n <= 0 || sum.size() != static_cast<size_t>(w) * h * 3)
+        return false;
+    winrt::com_ptr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(wic.put()))))
+        return false;
+    winrt::com_ptr<IWICStream> stream;
+    winrt::com_ptr<IWICBitmapEncoder> enc;
+    winrt::com_ptr<IWICBitmapFrameEncode> frame;
+    winrt::com_ptr<IPropertyBag2> props;
+    if (FAILED(wic->CreateStream(stream.put())) ||
+        FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) ||
+        FAILED(wic->CreateEncoder(GUID_ContainerFormatWmp, nullptr, enc.put())) ||
+        FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache)) ||
+        FAILED(enc->CreateNewFrame(frame.put(), props.put())))
+        return false;
+    if (props) {
+        PROPBAG2 bag{};
+        bag.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+        VARIANT value{};
+        value.vt = VT_R4;
+        value.fltVal = 0.95f;
+        props->Write(1, &bag, &value);
+    }
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat64bppRGBAHalf;
+    if (FAILED(frame->Initialize(props.get())) || FAILED(frame->SetSize(w, h)) ||
+        FAILED(frame->SetPixelFormat(&fmt)) || fmt != GUID_WICPixelFormat64bppRGBAHalf)
+        return false;
+    write_meta(frame.get(), MetaIn::Jxr);
+    constexpr UINT kRows = 64;
+    std::vector<float> line(static_cast<size_t>(w) * 4);
+    std::vector<uint16_t> strip(static_cast<size_t>(w) * 4 * kRows);
+    const float scale = 1.0f / static_cast<float>(n);
+    for (UINT y = 0; y < h; y += kRows) {
+        const UINT rows = std::min(kRows, h - y);
+        for (UINT r = 0; r < rows; ++r) {
+            const float* src = sum.data() + static_cast<size_t>(y + r) * w * 3;
+            for (UINT x = 0; x < w; ++x) {
+                for (int c = 0; c < 3; ++c)
+                    line[x * 4 + c] = src[x * 3 + c] * scale;
+                line[x * 4 + 3] = 1.0f;
+            }
+            DirectX::PackedVector::XMConvertFloatToHalfStream(
+                strip.data() + static_cast<size_t>(r) * w * 4, sizeof(uint16_t), line.data(),
+                sizeof(float), line.size());
+        }
+        if (FAILED(frame->WritePixels(rows, w * 8, rows * w * 8, reinterpret_cast<BYTE*>(strip.data()))))
+            return false;
+    }
+    return SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
 }
 
 // --- capture --------------------------------------------------------------
@@ -492,6 +656,97 @@ int64_t now_100ns() noexcept // the clock window capture stamps its frames with
     QueryPerformanceCounter(&t);
     QueryPerformanceFrequency(&f);
     return t.QuadPart / f.QuadPart * 10'000'000 + t.QuadPart % f.QuadPart * 10'000'000 / f.QuadPart;
+}
+
+// SDR white in this capture, measured: a small white window behind the game, on the same
+// display, captured the same way. What Windows reports can be wrong or missing, and then every
+// photo is too bright or too dark by that factor. Nothing when no frame came in time.
+std::optional<float> measure_white(Device& dev, HWND game) noexcept
+{
+    constexpr int kSide = 64;
+    static const ATOM cls = [] {
+        WNDCLASSW c{};
+        c.lpfnWndProc = DefWindowProcW;
+        c.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        c.hInstance = GetModuleHandleW(nullptr);
+        c.lpszClassName = L"PhotoStudioPlusWhite";
+        return RegisterClassW(&c);
+    }();
+    RECT r{};
+    if (!cls || !GetWindowRect(game, &r))
+        return std::nullopt;
+    struct Window {
+        HWND h = nullptr;
+        ~Window()
+        {
+            if (h)
+                DestroyWindow(h);
+        }
+    } win;
+    win.h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"PhotoStudioPlusWhite", L"",
+                            WS_POPUP, (r.left + r.right - kSide) / 2, (r.top + r.bottom - kSide) / 2,
+                            kSide, kSide, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!win.h)
+        return std::nullopt;
+    SetWindowPos(win.h, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateWindow(win.h);
+    try {
+        auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem,
+                                                     IGraphicsCaptureItemInterop>();
+        wgc::GraphicsCaptureItem item{nullptr};
+        winrt::check_hresult(interop->CreateForWindow(
+            win.h, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
+        auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            dev.winrt_device, wgd::DirectXPixelFormat::R16G16B16A16Float, 1, item.Size());
+        auto session = pool.CreateCaptureSession(item);
+        try {
+            session.IsBorderRequired(false);
+        } catch (...) {
+        }
+        session.StartCapture();
+        std::optional<float> white;
+        const ULONGLONG started = GetTickCount64();
+        while (!white && GetTickCount64() - started < 600) {
+            MSG m;
+            while (PeekMessageW(&m, win.h, 0, 0, PM_REMOVE))
+                DispatchMessageW(&m);
+            auto frame = pool.TryGetNextFrame();
+            if (!frame) {
+                Sleep(2);
+                continue;
+            }
+            auto access =
+                frame.Surface()
+                    .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            winrt::com_ptr<ID3D11Texture2D> tex, staging;
+            winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(tex.put())));
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            d.Usage = D3D11_USAGE_STAGING;
+            d.BindFlags = 0;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            d.MiscFlags = 0;
+            winrt::check_hresult(dev.d3d->CreateTexture2D(&d, nullptr, staging.put()));
+            dev.ctx->CopyResource(staging.get(), tex.get());
+            D3D11_MAPPED_SUBRESOURCE map{};
+            winrt::check_hresult(dev.ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &map));
+            const auto* p = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(map.pData) +
+                                                              d.Height / 2 * map.RowPitch) +
+                            d.Width / 2 * 4;
+            const float v = half(p[1]);
+            // The first frame can be from before the window was painted.
+            if (v > 0.5f && std::fabs(half(p[0]) - v) < 0.02f * v && std::fabs(half(p[2]) - v) < 0.02f * v)
+                white = v;
+            dev.ctx->Unmap(staging.get(), 0);
+            frame.Close();
+        }
+        session.Close();
+        pool.Close();
+        return white;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 // Brightness of a frame in StillPicture's cells: a few pixels averaged in each.
@@ -597,8 +852,31 @@ int64_t wait_for_clear_screen(Device& dev, wgc::Direct3D11CaptureFramePool& pool
 }
 
 // Captures one frame of `hwnd` and saves it. Runs on the capture thread.
+// Super debug: how long each part of a photo took.
+class Stages {
+public:
+    void done(const char* what) noexcept
+    {
+        LARGE_INTEGER now{}, hz{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&hz);
+        PSP_TRACE("stage: %s took %.1f ms", what,
+                  static_cast<double>(now.QuadPart - last_.QuadPart) * 1000.0 / static_cast<double>(hz.QuadPart));
+        last_ = now;
+    }
+
+private:
+    LARGE_INTEGER last_ = [] {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return t;
+    }();
+};
+
 void save_one(Device& dev, HWND hwnd)
 {
+    Stages stages;
+    g_partials.clear(); // those of a photo that was not saved stay
     g_shooting.store(true, std::memory_order_release);
     struct ShootingGuard {
         ~ShootingGuard() { g_shooting.store(false, std::memory_order_release); }
@@ -629,9 +907,17 @@ void save_one(Device& dev, HWND hwnd)
     winrt::check_hresult(interop->CreateForWindow(
         hwnd, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
 
+    const uint32_t exposure_set = grab_exposure_us();
+    // In a vehicle the exposure can run in real time (`vehicle_real_time` under [photo]): the
+    // game drives on at normal speed with its own hair and physics, and every frame it shows
+    // is kept. Below 1/8 s that is only two or three frames, so those are sliced as before.
+    constexpr uint32_t kRealTimeFromUs = 125000;
+    const bool real_time = exposure_set >= kRealTimeFromUs && game::follow_in_vehicle() &&
+                           core::setting_on(core::Setting::RealTime);
     const auto size = item.Size();
+    // Real time does not wait for this thread, so frames may queue up.
     auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        dev.winrt_device, wgd::DirectXPixelFormat::R16G16B16A16Float, 1, size);
+        dev.winrt_device, wgd::DirectXPixelFormat::R16G16B16A16Float, real_time ? 3 : 1, size);
     auto session = pool.CreateCaptureSession(item);
     try {
         session.IsCursorCaptureEnabled(false);
@@ -648,10 +934,26 @@ void save_one(Device& dev, HWND hwnd)
     // For a long exposure the world is then let run and every frame that arrives
     // during the exposure is averaged.
     const DisplayWhite display = display_white(hwnd);
-    const float white = display.white;
-    PSP_INFO("photo: display HDR %s, SDR white %.2f (%s)", display.hdr, white,
+    // Kept for a minute, so photos taken in a row do not wait for it again.
+    static std::optional<float> s_measured;
+    static ULONGLONG s_measured_at = 0;
+    static float s_reported = 0.0f;
+    static HMONITOR s_monitor = nullptr;
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!s_measured || GetTickCount64() - s_measured_at > 60'000 || s_reported != display.white ||
+        s_monitor != monitor) {
+        s_measured = measure_white(dev, hwnd);
+        s_measured_at = GetTickCount64();
+        s_reported = display.white;
+        s_monitor = monitor;
+    }
+    const std::optional<float> reported =
+        display.read ? std::optional<float>(display.white) : std::nullopt;
+    float white = sdr_white(s_measured, reported, g_game_hdr, 1.0f);
+    PSP_INFO("photo: display HDR %s, game HDR %s, SDR white %.2f (measured %.2f, reported %.2f %s)",
+             display.hdr, game_hdr_words(), white, s_measured.value_or(0.0f), display.white,
              display.read ? "from Windows" : "default, not readable");
-    uint32_t exposure_us = grab_exposure_us();
+    uint32_t exposure_us = exposure_set;
     const uint32_t exposure_asked = exposure_us;
     g_meta.clear();
     // Safety switch: a long exposure in a vehicle used to wedge the world update (fixed by
@@ -669,7 +971,7 @@ void save_one(Device& dev, HWND hwnd)
         }
     }
     // Shutters faster than 1/1000 s: the game's clocks step no finer than 1/3000 s per frame
-    // when slowed (floor at 0x6847660, Hermes 09a Q5), and nothing visibly moves in under a
+    // when slowed (floor at 0x6847660), and nothing visibly moves in under a
     // millisecond anyway, so these are taken as a still frame (with its sub-pixel
     // accumulation). The time asked for still goes in the metadata.
     if (exposure_us > 0 && exposure_us < 1000)
@@ -696,6 +998,7 @@ void save_one(Device& dev, HWND hwnd)
         {
             if (on)
                 game::timeflow_release(false);
+            game::timeflow_set_real_time(false);
         }
     } release_guard{released};
 
@@ -704,10 +1007,15 @@ void save_one(Device& dev, HWND hwnd)
     // frame only counts when its timestamp differs from the last one taken.
     int64_t last_stamp = -1;
     int64_t first_stamp = -1;
+    // Super debug keeps the first frame by itself, to hold against the finished photo.
+    std::vector<float> first_frame;
+    UINT first_w = 0, first_h = 0;
     Super sr;
     const uint32_t sr_asked = grab_super();
-    const uint32_t sr_want = game::camera_owns_pose() ? sr_asked : 1;
-    if (sr_asked > 1 && sr_want == 1)
+    const uint32_t sr_want = game::camera_owns_pose() && !real_time ? sr_asked : 1;
+    if (sr_asked > 1 && real_time)
+        PSP_WARN("photo: no super resolution in a real-time exposure (joining is too slow for it)");
+    else if (sr_asked > 1 && sr_want == 1)
         PSP_WARN("photo: super resolution needs photo mode's camera; this photo is screen size");
     // The upscaler keeps its history: frames rendered without it are aliased and carry a
     // fixed screen pattern that a moving long exposure locks onto (a fine mesh in the photo).
@@ -725,7 +1033,9 @@ void save_one(Device& dev, HWND hwnd)
         game::upscaler_force_reset(true);
     else if (sr_want > 1 && sr_fresh)
         PSP_WARN("photo: upscaler hook not live; super resolution frames share history (softer)");
+    stages.done("setting up");
     const int64_t clear_from = wait_for_clear_screen(dev, pool);
+    stages.done("waiting for a clear screen");
     const ULONGLONG clear_tick = GetTickCount64();
     // Only a state that was seen to work says anything about the menu coming back.
     const bool ui_known = game::photo_ui_state() == game::PhotoUi::Hidden;
@@ -745,7 +1055,8 @@ void save_one(Device& dev, HWND hwnd)
                     game::timeflow_stall_rescue();
                 // A long exposure that stopped the game: say where it stopped, once.
                 static bool s_dumped = false;
-                if (released && !s_dumped && game::timeflow_ms_since_pass() > 2500) {
+                if (released && !s_dumped && core::log_debug() &&
+                    game::timeflow_ms_since_pass() > 2500) {
                     s_dumped = true;
                     game::timeflow_dump_jobs("at the stall");
                     game::timeflow_dump_update_thread();
@@ -771,9 +1082,11 @@ void save_one(Device& dev, HWND hwnd)
                     Sleep(1);
                 continue;
             }
+            const int64_t gap = last_stamp < 0 ? 0 : stamp - last_stamp;
             last_stamp = stamp;
             if (first_stamp < 0)
                 first_stamp = stamp;
+            const int64_t taken_at = now_100ns();
             auto access =
                 frame.Surface()
                     .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -834,6 +1147,9 @@ void save_one(Device& dev, HWND hwnd)
                         sr.bh = h * sr.factor;
                         sr.rgb.assign(static_cast<size_t>(sr.bw) * sr.bh * 3, 0.0f);
                         sr.weight.assign(static_cast<size_t>(sr.bw) * sr.bh, 0.0f);
+                        sr.anchor = true;
+                        sr.match = exposure_us == 0;
+                        sr.agree = exposure_us != 0;
                         if (exposure_us != 0)
                             sr.sq.assign(static_cast<size_t>(sr.bw) * sr.bh, 0.0f);
                     }
@@ -841,7 +1157,8 @@ void save_one(Device& dev, HWND hwnd)
             }
             if (sum.size() != static_cast<size_t>(w) * h * 3)
                 sum.assign(static_cast<size_t>(w) * h * 3, 0.0f);
-            for (UINT y = 0; y < h; ++y) {
+            in_bands(0, h, [&](size_t, UINT from, UINT to) {
+            for (UINT y = from; y < to; ++y) {
                 const uint16_t* row = row_at(y);
                 float* acc = sum.data() + static_cast<size_t>(y) * w * 3;
                 for (UINT x = 0; x < w; ++x) {
@@ -851,11 +1168,39 @@ void save_one(Device& dev, HWND hwnd)
                     }
                 }
             }
+            });
             // Long exposures are joined too, with a motion map: where things move, each fine
             // pixel would average only the frames whose shift landed near it (a different
             // slice of time: a mesh), so there the enlarged plain average is used instead.
             if (sr.factor > 1 && w == sr.w && h == sr.h)
                 super_add(sr, [&](UINT x, UINT y, int c) { return half(row_at(y)[x * 4 + c]); });
+            if (core::trace_on()) {
+                double mean = 0.0;
+                float most = 0.0f;
+                for (UINT gy = 0; gy < 54; ++gy) {
+                    const uint16_t* row = row_at((2 * gy + 1) * h / 108);
+                    for (UINT gx = 0; gx < 96; ++gx) {
+                        const uint16_t* q = row + static_cast<size_t>((2 * gx + 1) * w / 192) * 4;
+                        const float l = 0.2126f * half(q[0]) + 0.7152f * half(q[1]) + 0.0722f * half(q[2]);
+                        mean += l / (54.0 * 96.0);
+                        most = std::max(most, l);
+                    }
+                }
+                core::trace("frame %d (%d seen): shown at %+.1f ms, %.1f ms after the last, picked up %.1f ms "
+                            "late, handled in %.1f ms; mean %.5f max %.2f; pass %u, game time %.5f s, camera "
+                            "frame %llu, upscales %u; joined %d skipped %d, shift %.3f %.3f px",
+                            averaged + 1, frames, static_cast<double>(stamp - first_stamp) / 1e4,
+                            static_cast<double>(gap) / 1e4, static_cast<double>(taken_at - stamp) / 1e4,
+                            static_cast<double>(now_100ns() - taken_at) / 1e4, mean / white, most / white,
+                            game::timeflow_passes(), game::timeflow_game_seconds(),
+                            static_cast<unsigned long long>(game::camera_frames()), game::upscaler_dispatches(),
+                            sr.joined, sr.skipped, sr.at_x, sr.at_y);
+                if (averaged == 0) {
+                    first_frame = sum;
+                    first_w = w;
+                    first_h = h;
+                }
+            }
             dev.ctx->Unmap(staging.get(), 0);
             ++averaged;
             return true;
@@ -896,11 +1241,11 @@ void save_one(Device& dev, HWND hwnd)
         // 2026-12-20 log proved the player-owner heuristic matches nothing, and a missed
         // component whips through 25..90 ms steps per pass). freeze_player_pose: hold the
         // body's anim rate at 0.0 so the pose cannot drift from the frozen strands.
-        // `vehicle_hair` (default 1): in a vehicle the hair is stepped at the world step
-        // instead of frozen; 0 freezes it as on foot.
-        game::timeflow_set_vehicle_hair(core::setting(core::Setting::VehicleHair));
+        game::timeflow_set_vehicle_hair_sync(core::setting(core::Setting::VehicleHairSync));
         game::timeflow_set_freeze_all(core::setting(core::Setting::FreezeAllHair));
-        game::timeflow_set_pose_freeze(core::setting(core::Setting::FreezePose));
+        game::timeflow_set_pose_freeze(real_time ? 0 : core::setting(core::Setting::FreezePose));
+        if (real_time)
+            game::timeflow_set_hair_fix(0);
         // In a vehicle every world pass is a chance for the game's vehicle jobs to trip over
         // the held world (rescued stalls), so fewer, longer passes there for now.
         if (game::follow_in_vehicle())
@@ -936,8 +1281,13 @@ void save_one(Device& dev, HWND hwnd)
         const ULONGLONG deadline = GetTickCount64() + 5000 + static_cast<ULONGLONG>(samples) * 400;
         for (int i = 0; i < samples; ++i) {
             if (jittered) {
-                const double jx = (halton(i + 1, 2) - 0.5) * 2.0;
-                const double jy = (halton(i + 1, 3) - 0.5) * 2.0;
+                // Screen size: at most half a pixel either way, or the average gets soft.
+                // Super resolution lines the frames up, so it can use the wider pattern.
+                const bool joins = sr_want > 1 && static_cast<size_t>(size.Width) * size.Height * 4 <=
+                                                      kSuperMaxPixels;
+                const double reach = joins ? 2.0 : 1.0;
+                const double jx = (halton(i + 1, 2) - 0.5) * reach;
+                const double jy = (halton(i + 1, 3) - 0.5) * reach;
                 game::camera_jitter_px(static_cast<float>(jx), static_cast<float>(jy),
                                        static_cast<float>(size.Height));
                 const uint64_t mark = game::camera_frames();
@@ -956,6 +1306,62 @@ void save_one(Device& dev, HWND hwnd)
         }
         if (jittered)
             game::camera_jitter_px(0.0f, 0.0f, 0.0f);
+    } else if (real_time) {
+        const double exposure_s = exposure_us / 1e6;
+        game::timeflow_set_slice(0.0f);
+        game::timeflow_set_real_time(true);
+        // next_frame drops the capture's first three frames; drop them while still held.
+        const ULONGLONG warm_deadline = GetTickCount64() + 500;
+        while (frames < 3 && GetTickCount64() < warm_deadline) {
+            if (auto f = pool.TryGetNextFrame()) {
+                f.Close();
+                ++frames;
+            } else {
+                Sleep(1);
+            }
+        }
+        game::timeflow_release(true);
+        released = true;
+        // A frame reaches the screen a few passes after the world made it, and one still frame
+        // among a dozen shows as a ghost: the first passes are never kept. `exposure_preroll_ms`
+        // makes this run longer, for hair that still has to settle.
+        constexpr uint32_t kLeadPasses = 4;
+        const double lead_s = core::setting(core::Setting::Preroll) / 1000.0;
+        const ULONGLONG lead_deadline = GetTickCount64() + 5000;
+        while ((game::timeflow_passes() < kLeadPasses || game::timeflow_game_seconds() < lead_s) &&
+               GetTickCount64() < lead_deadline) {
+            if (auto f = pool.TryGetNextFrame()) {
+                f.Close();
+                continue;
+            }
+            game::timeflow_stall_rescue();
+            Sleep(1);
+        }
+        while (auto f = pool.TryGetNextFrame())
+            f.Close();
+        start_s = game::timeflow_game_seconds();
+        const uint32_t lead_passes = game::timeflow_passes();
+        const int frames_before = frames;
+        LARGE_INTEGER from{}, to{};
+        QueryPerformanceCounter(&from);
+        double longest_gap = 0.0;
+        LARGE_INTEGER last = from;
+        // A slow computer only gets as long as it needs at 1/5 of normal speed.
+        const ULONGLONG deadline = GetTickCount64() + 5000 + static_cast<ULONGLONG>(exposure_s * 5000.0);
+        while (next_frame(deadline)) {
+            QueryPerformanceCounter(&to);
+            longest_gap = std::max(longest_gap, static_cast<double>(to.QuadPart - last.QuadPart) / qpc_hz);
+            last = to;
+            if (game::timeflow_game_seconds() - start_s >= exposure_s)
+                break;
+        }
+        QueryPerformanceCounter(&to);
+        const double took = static_cast<double>(to.QuadPart - from.QuadPart) / qpc_hz;
+        PSP_INFO("photo: real-time exposure: %.3f s of game time in %.3f s, %u passes, %d frames kept "
+                 "of %d shown (%.1f a second), longest wait %.0f ms; %.3f s and %u passes before it",
+                 game::timeflow_game_seconds() - start_s, took, game::timeflow_passes() - lead_passes,
+                 averaged, frames - frames_before, took > 0.0 ? averaged / took : 0.0,
+                 longest_gap * 1000.0, start_s, lead_passes);
     } else {
         // A long exposure timed by the engine: every pass of the game's time module advances
         // the world by exposure / samples of game time (the time module scales each pass by
@@ -971,7 +1377,11 @@ void save_one(Device& dev, HWND hwnd)
         // forward, frizz or clip, then settle); recording only after they settle keeps that
         // out of the photo. In a moving car this is just a few metres more of the drive.
         // `exposure_preroll_ms` under [photo], 0..2000, default 400.
-        const int preroll_ms = core::setting(core::Setting::Preroll);
+        // Frozen hair and cloth have nothing to settle: the run would only let the people and
+        // the vehicle move on from the moment that was framed, so it is left out.
+        const game::HairMotion hair = game::timeflow_hair_motion();
+        const bool at_once = hair != game::HairMotion::Loose;
+        const int preroll_ms = at_once ? 0 : core::setting(core::Setting::Preroll);
         if (preroll_ms > 0) {
             const double preroll_s = preroll_ms / 1000.0;
             game::timeflow_set_slice(1.0f / static_cast<float>(exposure_fps));
@@ -996,6 +1406,65 @@ void save_one(Device& dev, HWND hwnd)
                 f.Close();
         }
         game::timeflow_set_slice(static_cast<float>(exposure_s / samples));
+        game::timeflow_set_exposure(static_cast<float>(exposure_s));
+        if (at_once) {
+            PSP_INFO("photo: settle run skipped (hair frozen), no ramp");
+            // next_frame drops the capture's first three frames. Drop them while the world is
+            // still held, so they do not cost the start of the exposure.
+            PictureMoved picture;
+            std::vector<float> cells;
+            winrt::com_ptr<ID3D11Texture2D> cell_staging;
+            D3D11_TEXTURE2D_DESC cell_have{};
+            const auto read_cells = [&](wgc::Direct3D11CaptureFrame& f) {
+                auto access = f.Surface()
+                                  .as<::Windows::Graphics::DirectX::Direct3D11::
+                                          IDirect3DDxgiInterfaceAccess>();
+                winrt::com_ptr<ID3D11Texture2D> tex;
+                winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(tex.put())));
+                frame_cells(dev, tex.get(), cell_staging, cell_have, cells);
+                f.Close();
+            };
+            const ULONGLONG warm_deadline = GetTickCount64() + 500;
+            while (frames < 3 && GetTickCount64() < warm_deadline) {
+                if (auto f = pool.TryGetNextFrame()) {
+                    read_cells(f);
+                    picture.held(cells);
+                    ++frames;
+                } else {
+                    Sleep(1);
+                }
+            }
+            game::timeflow_dump_jobs("before release");
+            game::timeflow_release(true);
+            released = true;
+            // Frames shown before the world moved are not part of the exposure.
+            const ULONGLONG first_deadline = GetTickCount64() + 3000;
+            while (game::timeflow_passes() == 0 && GetTickCount64() < first_deadline) {
+                game::timeflow_stall_rescue();
+                Sleep(1);
+            }
+            // The next few pictures still show the framed moment (0.4.42 kept them: a sign left
+            // one copy several times as strong as the others). The exposure starts with the
+            // first one that has moved. Where nothing in view moves it does not matter which.
+            constexpr uint32_t kLeadMost = 8;
+            int waited = 0;
+            bool moved = false;
+            while (!moved && game::timeflow_passes() < kLeadMost &&
+                   GetTickCount64() < first_deadline) {
+                if (auto f = pool.TryGetNextFrame()) {
+                    read_cells(f);
+                    moved = picture.moved(cells);
+                    waited += moved ? 0 : 1;
+                } else {
+                    game::timeflow_stall_rescue();
+                    Sleep(1);
+                }
+            }
+            start_s = game::timeflow_game_seconds();
+            PSP_INFO("photo: %d still pictures left out, exposure from pass %u (%.4f s, %s)",
+                     waited, game::timeflow_passes(), start_s,
+                     moved ? "the picture moved" : "no movement seen");
+        }
         const ULONGLONG deadline = GetTickCount64() + 5000 + static_cast<ULONGLONG>(samples) * 200;
         while (GetTickCount64() < deadline) {
             if (!released) {
@@ -1015,8 +1484,10 @@ void save_one(Device& dev, HWND hwnd)
             }
             if (sr_want > 1) {
                 const int i = averaged + 1;
-                game::camera_jitter_px(static_cast<float>((halton(i, 2) - 0.5) * 2.0),
-                                       static_cast<float>((halton(i, 3) - 0.5) * 2.0),
+                // Half a pixel either way: what moves is averaged without lining it up.
+                const double jx = halton(i, 2) - 0.5, jy = halton(i, 3) - 0.5;
+                sr.asked.emplace_back(jx, jy);
+                game::camera_jitter_px(static_cast<float>(jx), static_cast<float>(jy),
                                        static_cast<float>(size.Height));
             }
             if (!next_frame(deadline))
@@ -1047,6 +1518,7 @@ void save_one(Device& dev, HWND hwnd)
     }
     session.Close();
     pool.Close();
+    stages.done("taking the frames");
     if (averaged == 0) {
         PSP_WARN("photo: no usable frame (%d frames, %d black, %d repeats)", frames, black, repeats);
         return;
@@ -1071,14 +1543,15 @@ void save_one(Device& dev, HWND hwnd)
                 super_enlarge(sr, enlarged);
             }
             super_finish(sr, sum, averaged);
-            // Takes back the blur of joining screen pixels onto the finer grid (amount 0.6
-            // was best in the offline test). `sr_sharpen` (percent, 0 = off) under [photo].
-            // Not on long exposures: motion has no fine detail to bring back, and sharpening
-            // would only lift noise in the streaks.
+            // Undoes the known blur of joining screen pixels onto the finer grid. `sr_sharpen`
+            // (percent, 0 = off, 60 = closest to the scene offline) under [photo].
             const int pct = core::setting(core::Setting::Sharpen);
             super_sharpen(sr, sum, static_cast<float>(pct) / 100.0f);
             if (exposure_us != 0) {
-                const double still = super_blend_motion(sr, sum, enlarged, averaged);
+                const double still = super_blend_motion(sr, sum, enlarged);
+                PSP_INFO("photo: long exposure: camera offsets seen %d frames later, direction %s",
+                         sr.guess_best / 2, sr.guess_best >= kAskedDelays * 2 ? "none"
+                                            : sr.guess_best % 2 ? "reversed" : "as asked");
                 PSP_INFO("photo: long exposure: %.0f%% of the picture still with detail (joined), the rest "
                          "from the enlarged average", still * 100.0);
             }
@@ -1088,7 +1561,10 @@ void save_one(Device& dev, HWND hwnd)
             PSP_WARN("photo: too few frames to join; this photo is screen size");
         }
         sr = Super{};
+    } else if (jittered && averaged > 1) {
+        still_restore(sum, w, h);
     }
+    stages.done("joining and sharpening");
     // A windowed game is captured with its frame and title bar; the photo is only the
     // client area. The capture covers the window's visible frame (DWM's extended frame
     // bounds), so the client rect is cut out of it, scaled if the two sizes differ. DWM
@@ -1154,12 +1630,48 @@ void save_one(Device& dev, HWND hwnd)
                      linear_source ? "linear source, tone mapped once" : "sRGB source, linearised");
     }
 
+    // The brightest value, and the brightness only 1 pixel in 5000 exceeds: single sparkles must
+    // not decide how the rest of the picture is fitted into SDR.
+    float peak = 0.0f, bright = 0.0f;
+    {
+        const float n_scale = 1.0f / (white * static_cast<float>(averaged));
+        std::vector<uint32_t> bins(4096); // 256 an octave, 1/16 to 4096 times white
+        const size_t px = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < px; ++i) {
+            const float m = std::max({sum[i * 3 + 0], sum[i * 3 + 1], sum[i * 3 + 2]}) * n_scale;
+            if (!std::isfinite(m) || m <= 0.0f)
+                continue;
+            peak = std::max(peak, m);
+            if (m > 0.0625f)
+                ++bins[std::min<size_t>(static_cast<size_t>(std::log2(m * 16.0f) * 256.0f), 4095)];
+        }
+        size_t over = 0;
+        for (size_t i = bins.size(); i-- > 0 && bright == 0.0f;)
+            if ((over += bins[i]) > px / 5000)
+                bright = std::exp2(static_cast<float>(i + 1) / 256.0f) / 16.0f;
+    }
+    if (!s_measured && !reported) {
+        const float better = sdr_white(s_measured, reported, g_game_hdr, bright * white);
+        if (better != white)
+            PSP_WARN("photo: SDR white is not known; %.2f is taken from the picture", better);
+        peak *= white / better;
+        bright *= white / better;
+        white = better;
+    }
+    // HDR on the desktop shows in the measured white too, when Windows does not say.
+    const bool desktop_hdr = std::string_view(display.hdr) == "on" ||
+                             (std::string_view(display.hdr) == "unknown" && white > 1.001f);
+    const bool is_hdr = hdr_picture(desktop_hdr, g_game_hdr, bright);
     const OutputFormat format = grab_format();
+    const bool hdr_copy =
+        is_hdr && core::setting_on(core::Setting::HdrPhotos) && format != OutputFormat::Dng;
+    PSP_INFO("photo: %s picture, brightest %.2f, highlights %.2f of SDR white%s",
+             is_hdr ? "HDR" : "SDR", peak, bright, hdr_copy ? "; an HDR copy is saved too" : "");
     {
         const char* cam = game::camera_shot_locked() ? "shot camera (locked)"
                           : game::camera_studio_on() ? "studio camera"
                                                      : "game camera";
-        char m[1024];
+        char m[1280];
         std::snprintf(
             m, sizeof m,
             "%s %s\n"
@@ -1174,6 +1686,7 @@ void save_one(Device& dev, HWND hwnd)
             "Size: %ux%u\n"
             "Format: %s\n"
             "SDR white: %.2f (%s source, %s, HDR %s)\n"
+            "Picture: %s (game HDR %s, highlights %.2f of SDR white)\n"
             "Stall rescues: %u\n"
             "Shared-block waits: %u",
             studio::kName, studio::kVersion, exposure_asked / 1e6,
@@ -1185,11 +1698,14 @@ void save_one(Device& dev, HWND hwnd)
             sr_joined, exposure_us ? "long exposure, motion-blended" : sr_fresh ? "fresh" : "converged", grab_follow() ? "on" : "off",
             game::follow_in_vehicle() ? "yes" : "no", cam, game::camera_motion_blur(), w, h,
             grab_format_name(format), white, linear_source ? "linear" : "sRGB",
-            display.read ? "from Windows" : "default", display.hdr,
+            s_measured ? "measured" : display.read ? "from Windows" : "default", display.hdr, is_hdr ? "HDR" : "SDR",
+            game_hdr_words(), bright,
             exposure_us ? game::timeflow_rescues() : 0u,
             exposure_us ? game::timeflow_block_waits() : 0u);
         g_meta = m;
+        PSP_TRACE("in the file: %s", m);
     }
+    stages.done("cropping and measuring");
     // Both files share one name so they sort together.
     const std::wstring png_path = photo_path(nullptr);
     if (png_path.empty()) {
@@ -1197,6 +1713,19 @@ void save_one(Device& dev, HWND hwnd)
         return;
     }
     char narrow[MAX_PATH * 2] = {};
+    std::optional<HdrToSdr> fit;
+    if (is_hdr)
+        fit.emplace(white * 80.0f, bright);
+    const auto keep_first = [&] {
+        const std::wstring side = core::trace_side_path(L" first frame.png");
+        std::vector<uint8_t> pixels;
+        if (first_frame.empty() || side.empty())
+            return;
+        if (encode_bgra(first_frame, 1, first_w, first_h, white, pixels, fit ? &*fit : nullptr, !is_hdr) &&
+            write_png(side, first_w, first_h, pixels))
+            core::trace("first frame kept (%ux%u)", first_w, first_h);
+        stages.done("keeping the first frame");
+    };
 
     if (format == OutputFormat::DngPng || format == OutputFormat::DngJpg ||
         format == OutputFormat::Dng) {
@@ -1206,7 +1735,8 @@ void save_one(Device& dev, HWND hwnd)
         shot.width = w;
         shot.height = h;
         shot.exposure_seconds = static_cast<float>(exposure_asked / 1e6);
-        shot.hdr_source = white > 1.001f;
+        shot.hdr_source = is_hdr;
+        shot.peak = peak;
         const float scale = 1.0f / (white * static_cast<float>(averaged));
         const bool ok = dng_write(dng_path, shot, [&](uint32_t y, float* rgb) {
             const float* src = sum.data() + static_cast<size_t>(y) * w * 3;
@@ -1218,16 +1748,35 @@ void save_one(Device& dev, HWND hwnd)
             PSP_INFO("photo saved: %ux%u raw %s", w, h, narrow);
         else
             PSP_WARN("photo: could not write the DNG %s", narrow);
-        if (format == OutputFormat::Dng)
+        core::trace_photo(dng_path);
+        stages.done("writing the DNG");
+        if (format == OutputFormat::Dng) {
+            if (ok)
+                drop_partials();
+            keep_first();
             return; // raw only: no display file
+        }
+    }
+
+    if (hdr_copy) {
+        const std::wstring jxr_path = png_path.substr(0, png_path.size() - 3) + L"jxr";
+        const bool ok = write_jxr(jxr_path, w, h, sum, averaged);
+        WideCharToMultiByte(CP_UTF8, 0, jxr_path.c_str(), -1, narrow, sizeof narrow, nullptr, nullptr);
+        if (ok)
+            PSP_INFO("photo saved: %ux%u HDR %s", w, h, narrow);
+        else
+            PSP_WARN("photo: could not write the HDR copy %s", narrow);
+        core::trace_photo(jxr_path);
+        stages.done("writing the HDR copy");
     }
 
     PSP_INFO("photo: encoding %ux%u", w, h);
     std::vector<uint8_t> bgra;
-    if (!encode_bgra(sum, averaged, w, h, white, bgra)) {
+    if (!encode_bgra(sum, averaged, w, h, white, bgra, fit ? &*fit : nullptr, !is_hdr)) {
         PSP_WARN("photo: nothing to encode");
         return;
     }
+    stages.done("tone mapping");
     if (format == OutputFormat::Jpg || format == OutputFormat::DngJpg) {
         const std::wstring jpg_path = png_path.substr(0, png_path.size() - 3) + L"jpg";
         WideCharToMultiByte(CP_UTF8, 0, jpg_path.c_str(), -1, narrow, sizeof narrow, nullptr, nullptr);
@@ -1236,6 +1785,10 @@ void save_one(Device& dev, HWND hwnd)
             return;
         }
         PSP_INFO("photo saved: %ux%u (sdr white %.2f) %s", w, h, white, narrow);
+        core::trace_photo(jpg_path);
+        stages.done("writing the JPG");
+        drop_partials();
+        keep_first();
         return;
     }
     PSP_INFO("photo: writing the PNG");
@@ -1245,6 +1798,10 @@ void save_one(Device& dev, HWND hwnd)
     }
     WideCharToMultiByte(CP_UTF8, 0, png_path.c_str(), -1, narrow, sizeof narrow, nullptr, nullptr);
     PSP_INFO("photo saved: %ux%u (sdr white %.2f) %s", w, h, white, narrow);
+    core::trace_photo(png_path);
+    stages.done("writing the PNG");
+    drop_partials();
+    keep_first();
 }
 
 void thread_main()
@@ -1269,6 +1826,7 @@ void thread_main()
             g_pending = 0; // presses that arrive while saving become one photo
         }
         const uint64_t ticket = g_seq.load(std::memory_order_acquire);
+        core::trace_shot_begin();
         try {
             if (!have_device)
                 have_device = make_device(dev);
@@ -1284,6 +1842,7 @@ void thread_main()
         } catch (...) {
             PSP_WARN("photo: capture failed");
         }
+        core::trace_shot_end();
         // Whoever asked for this capture may be holding the game's shutter open, waiting for
         // it to finish (see grab_capture_blocking).
         g_finished.store(ticket, std::memory_order_release);
@@ -1297,9 +1856,12 @@ void thread_main()
 
 void grab_start() noexcept
 {
+    core::trace_start(photo_dir());
     if (g_thread.joinable())
         return;
     try {
+        g_game_hdr = read_game_hdr();
+        PSP_INFO("photo: HDR is %s in the game's settings", game_hdr_words());
         g_thread = std::thread(thread_main);
     } catch (...) {
         PSP_WARN("photo: could not start the capture thread");

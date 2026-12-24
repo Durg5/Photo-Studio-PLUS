@@ -48,6 +48,11 @@ void VISE_CALL hud(void*, const vise_draw_api_v1* draw)
             v.at_start[i] = g_at_start[i];
             v.opened[i] = g_opened[i].load(std::memory_order_relaxed);
         }
+        static core::Look s_own[core::kOwnLooks]; // render thread only
+        for (int i = 0; i < core::kOwnLooks; ++i) {
+            (void)core::own_look(i, s_own[i]);
+            v.own[i] = s_own[i];
+        }
         OverlayPainter(*draw).draw(v);
     } catch (...) {
     }

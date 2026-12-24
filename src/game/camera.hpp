@@ -14,7 +14,10 @@ void camera_frame(uintptr_t cam, bool fresh) noexcept;
 // pose from (not just over the result), so everything the game derives from the camera's
 // position this frame, depth of field included, uses the Studio/shot pose. Puts the game's
 // own values back when the plugin stops driving. `[studio] drive_source=0` turns it off.
-void camera_pre_update(uintptr_t cam_obj) noexcept;
+void camera_pre_update(uintptr_t cam_obj, bool fresh) noexcept;
+
+// Camera thread, after camera_frame: what super debug keeps about this frame.
+void camera_trace(uintptr_t cam_obj, bool fresh) noexcept;
 
 // Sub-pixel offset for the next rendered frames, in pixels, measured against a viewport
 // `view_height` pixels tall. Zero, zero cancels it. Any thread; applied on the camera thread.

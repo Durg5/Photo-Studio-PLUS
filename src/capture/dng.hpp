@@ -7,8 +7,9 @@
 // the frame comes along. It is mosaicked RGGB through a neutral virtual sensor, given
 // shot and read noise that the file declares in NoiseProfile, and written as 16-bit words
 // over a 14-bit range (black 512, white 16383) with paper white at 75% of green, so a raw
-// converter has about 0.4 stop of headroom above white plus everything an HDR source
-// carries beyond it. No tone curve, contrast or saturation is applied.
+// converter has about 0.4 stop of headroom above white. A picture with brighter highlights
+// (up to 16 times white) is stored darker so they fit, and BaselineExposure says by how much.
+// No tone curve, contrast or saturation is applied.
 
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,7 @@ struct DngShot {
     uint32_t iso = 100;
     float exposure_seconds = 0.0f; // 0 = written as 1/125 s
     bool hdr_source = false;       // false: highlights were already tone mapped by the game
+    float peak = 1.0f;             // brightest value in the picture; paper white is 1
 };
 
 // Fills `rgb` (width * 3 floats) with row `y` in linear light.

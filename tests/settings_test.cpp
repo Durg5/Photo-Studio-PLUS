@@ -22,8 +22,13 @@ int main()
     CHECK(parsed("[photo]\nexposure_fps=", Setting::ExposureFps) == 240);
     CHECK(parsed("[photo]\n;exposure_fps=60\nexposure_fps=90", Setting::ExposureFps) == 90);
     CHECK(parsed("[studio]\nexposure_fps=90", Setting::ExposureFps) == 240);
-    CHECK(parsed("[photo]\nvehicle_hair=off", Setting::VehicleHair) == 0);
-    CHECK(parsed("[photo]\nvehicle_hair=2", Setting::VehicleHair) == 1);
+    CHECK(parsed("[photo]\nvehicle_hair=1\nexposure_fps=90", Setting::ExposureFps) == 90);
+    CHECK(parsed("[photo]\nvehicle_hair=0", Setting::VehicleHairSync) == 1);
+    CHECK(parsed("[photo]\nvehicle_hair_sync=off", Setting::VehicleHairSync) == 0);
+    CHECK(parsed("[photo]\nvehicle_hair_sync=2", Setting::VehicleHairSync) == 1);
+    CHECK(parsed("[photo]\nvehicle_hair_sync=on", Setting::VehicleHairSync) == 1);
+    CHECK(parsed("[photo]", Setting::RealTime) == 0);
+    CHECK(parsed("[photo]\nvehicle_real_time=on", Setting::RealTime) == 1);
     CHECK(parsed("[photo]\nformat=9", Setting::Format) == 0);
     CHECK(parsed("[photo]\nsuper_resolution=0", Setting::SuperRes) == 1);
     CHECK(parsed("[photo]\nmotion_blur=-1", Setting::MotionBlur) == -1);

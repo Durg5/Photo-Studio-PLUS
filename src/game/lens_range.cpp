@@ -5,6 +5,7 @@
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "core/settings.hpp"
+#include "core/trace.hpp"
 #include "game/lens_math.hpp"
 #include "game/photo_mode.hpp"
 #include "game/sites.hpp"
@@ -94,6 +95,21 @@ bool aperture_curve(uintptr_t director, lens::ApertureCurve& c) noexcept
     return c.knee > 0 && c.hi > c.lo;
 }
 
+// Super debug: photo mode's eight camera sliders and what they come to, when one changes.
+void trace_lens(uintptr_t director, const float* settings) noexcept
+{
+    static float s_last[10] = {};
+    float v[10];
+    std::copy_n(settings, 8, v);
+    v[8] = at(director, site::kDirAperture);
+    v[9] = at(director, site::kDirFocus);
+    if (std::equal(v, v + 10, s_last))
+        return;
+    std::copy_n(v, 10, s_last);
+    core::trace_state("lens", "f/%.3f, focus %.3f m, sliders %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+                      v[8], v[9], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
 // --- Slider positions to lens values, every camera frame --------------------------------
 
 void apply_detour(uintptr_t director, const float* settings)
@@ -108,6 +124,8 @@ void apply_detour(uintptr_t director, const float* settings)
     if (aperture_curve(director, c))
         *reinterpret_cast<float*>(director + site::kDirAperture) =
             c.f_number(settings[site::kLaneAperture]);
+    if (core::trace_on())
+        trace_lens(director, settings);
 }
 
 // --- Lens values to slider positions, once as photo mode opens --------------------------
